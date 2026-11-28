@@ -101,9 +101,7 @@ case "$cmd" in
              for i in \$(seq 20); do pgrep -f 'config:=$NAV_CFG' >/dev/null || break; sleep 1; done
              pgrep -f 'config:=$NAV_CFG' >/dev/null && { echo 'still running after 20 s; sending TERM'; pkill -TERM -f 'config:=$NAV_CFG'; sleep 3; }
              echo 'dc+costmap launch stopped'
-           else echo 'dc+costmap launch not running'; fi
-           systemctl start glide_launch.service || true
-           echo -n 'glide_launch.service: '; systemctl is-active glide_launch.service || echo '(inactive: see the ALLOW_NAVIGATION flag in the troubleshooting log)'"
+           else echo 'dc+costmap launch not running'; fi"
         ;;
       status)
         R "$ROSENV
