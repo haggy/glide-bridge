@@ -41,7 +41,10 @@ CAMERA_TOPICS: tuple[str, ...] = (
     "/camera_down/color/image_raw_rfps", "/camera_down/depth/image_raw_rfps",
 )
 BASE_TOPICS: tuple[str, ...] = CAMERA_TOPICS + ("/odom", "/imu", "/gps/fix")
-NAV_TOPICS: tuple[str, ...] = ("/local_costmap/costmap", "/cmd_vel", "/tf", "/tf_static")
+NAV_TOPICS: tuple[str, ...] = ("/local_costmap/costmap", "/tf", "/tf_static")
+# Recorded in nav mode but legitimately empty: /cmd_vel only carries messages while Nav2 has a
+# goal (goals_orchestrator is off), and Glidance's costmap publishes full maps, not updates.
+NAV_MAY_BE_EMPTY: tuple[str, ...] = ("/cmd_vel", "/local_costmap/costmap_updates")
 
 
 def is_finalized(f: Path) -> bool:
@@ -141,6 +144,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not n:
             missing.append(t)
         print(f"  {n:7d}  {hz:6.2f}  {t}{flag}")
+    if not args.dc:
+        for t in NAV_MAY_BE_EMPTY:
+            n = counts.get(t, 0)
+            note = "" if n else "   (empty is normal: no Nav2 goal / full maps only)"
+            print(f"  {n:7d}  {n / dur if dur > 0 else 0:6.2f}  {t}{note}")
+        expected += list(NAV_MAY_BE_EMPTY)
     others = sorted(t for t in counts if t not in expected)
     if others:
         print("\n  also recorded:")

@@ -71,12 +71,30 @@ echo "$orphans" | cut -c1-120
 n=$(echo "$orphans" | wc -l)
 if [ "$DRY" = 1 ]; then echo "$n orphaned process(es); dry run, nothing killed"; exit 0; fi
 pids=$(echo "$orphans" | cut -d" " -f1)
-kill -TERM $pids 2>/dev/null
-for i in $(seq 10); do
-  alive=""; for p in $pids; do [ -d /proc/$p ] && alive="$alive $p"; done
-  [ -z "$alive" ] && break; sleep 1
+# Escalate gently. SIGINT is what ROS nodes treat as Ctrl-C: rclcpp shuts down and drivers
+# close their serial ports. SIGKILL gives them no chance to, and a hardware driver killed
+# mid-transfer can leave its board stuck until a hard power cycle (handle board, 2026-11-28).
+alive=$pids
+for step in INT:15 TERM:10; do
+  sig=${step%:*}; secs=${step#*:}
+  kill -$sig $alive 2>/dev/null
+  for i in $(seq $secs); do
+    left=""; for p in $alive; do [ -d /proc/$p ] && left="$left $p"; done
+    alive=$left; [ -z "$alive" ] && break; sleep 1
+  done
+  [ -z "$alive" ] && break
+  echo "still running after SIG$sig + ${secs} s:$alive"
 done
-[ -n "$alive" ] && { echo "still alive after 10 s, sending KILL:$alive"; kill -KILL $alive 2>/dev/null; }
+if [ -n "$alive" ]; then
+  for p in $alive; do
+    c=$(tr "\0" " " < /proc/$p/cmdline 2>/dev/null)
+    case "$c" in *board_driver*|*motorboard*|*handleboard*)
+      echo "WARNING: SIGKILL on a hardware driver ($p ${c%% *}); if its board stops responding"
+      echo "         (e.g. the record button does nothing), power-cycle the robot (soft reboot may hang)." ;;
+    esac
+  done
+  echo "sending KILL:$alive"; kill -KILL $alive 2>/dev/null
+fi
 echo "stopped $n orphaned process(es)"
 '
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -173,9 +191,12 @@ case "$cmd" in
         R "$ROSENV
            echo -n 'launch: '; pgrep -f '$NAV_PAT' >/dev/null && echo running || echo stopped
            echo -n 'glide_launch.service: '; systemctl is-active glide_launch.service || true
-           echo '-- nodes:'; timeout 10 ros2 node list 2>/dev/null | grep -E 'controller_server|traversability|overhead_point|ir_filter|lifecycle' || echo '  (none of the costmap nodes)'
-           echo '-- /local_costmap/costmap rate:'; timeout 8 ros2 topic hz /local_costmap/costmap 2>&1 | grep -m2 -E 'average|WARNING' || echo '  no messages in 8 s'
-           echo '-- TF map -> base_footprint (costmap global_frame is map):'; timeout 5 ros2 run tf2_ros tf2_echo map base_footprint 2>&1 | grep -m3 -E 'Translation|Rotation|exist|Invalid' || echo '  no transform in 5 s'"
+           # Processes, not ros2 node list: DDS discovery times out under load and printed
+           # none of the costmap nodes while they were all running.
+           echo '-- costmap processes:'; for n in controller_server lifecycle_manager ir_filter_node traversability_filter_node overhead_point_filter_node; do c=\$(pgrep -c -f \"^[^ ]*\$n \"); echo \"  \$n: \${c:-0}\"; done
+           echo -n '-- load: '; cut -d' ' -f1-3 /proc/loadavg
+           echo '-- /local_costmap/costmap rate:'; PYTHONUNBUFFERED=1 timeout 20 ros2 topic hz /local_costmap/costmap 2>&1 | grep -m1 average || echo '  no rate within 20 s. Under heavy load the ros2 CLI often fails to discover topics in time; a short test bag + demos/check_bag.py is the reliable check.'
+           echo '-- TF map -> base_footprint (costmap global_frame is map):'; timeout 15 ros2 run tf2_ros tf2_echo map base_footprint 2>&1 | grep -m3 -E 'Translation|Rotation' || echo '  no transform in 15 s'"
         ;;
       log)
         R "tail -n ${2:-50} -f $DEST_DIR/nav.log"
