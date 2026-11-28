@@ -31,10 +31,25 @@ set -euo pipefail
 HOST=${GLIDE_HOST:-10.42.0.45}
 DEST_DIR=/data/glide_link
 NAV_CFG=$DEST_DIR/glide_alpha2_dc_nav.yaml
+# pgrep/pkill -f match the whole command line, and the remote `sh -c '...'` that ssh runs
+# contains the search text itself, so a plain pattern always finds that shell and reports
+# "running". Anchor on the interpreter instead: the real processes start with python3
+# (ros2 is `#!/usr/bin/env python3`; run_relay.sh execs /usr/bin/python3), the shell never does.
+NAV_PAT="^[^ ]*python[0-9.]* [^ ]*ros2 launch .*config:=$NAV_CFG"
+RELAY_PAT='^[^ ]*python[0-9.]* [^ ]*glide_link_relay[.]py'
 HERE=$(cd "$(dirname "$0")" && pwd)
 SSH_OPTS=(-o ControlMaster=auto -o "ControlPath=$HOME/.ssh/glide-%r@%h:%p" -o ControlPersist=10m
           -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new)
-R() { ssh "${SSH_OPTS[@]}" "root@$HOST" "$@"; }
+# Open the shared connection as its own detached process first. If the first `ssh` of a
+# run became the master instead, it would keep this script's stdout/stderr open for the
+# 10 min ControlPersist, so `./glide_robot.sh ... | tail` or `$(...)` would hang. Password
+# prompts go to /dev/tty, so this still works interactively; on failure, the R call below
+# reports the real error.
+master() {
+  ssh "${SSH_OPTS[@]}" -O check "root@$HOST" >/dev/null 2>&1 ||
+    ssh "${SSH_OPTS[@]}" -o ControlMaster=yes -fN "root@$HOST" </dev/null >/dev/null 2>&1 || true
+}
+R() { master; ssh "${SSH_OPTS[@]}" "root@$HOST" "$@"; }
 ROSENV='set +u; source /usr/bin/ros_setup.bash; cd /shared; source /shared/setup.bash;
 export ROS_DOMAIN_ID=33 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp CYCLONEDDS_URI=file:///etc/cyclonedds/localhost_config.xml;'
 
@@ -47,16 +62,19 @@ case "$cmd" in
     R "chmod +x $DEST_DIR/*.sh $DEST_DIR/*.py && ls -l $DEST_DIR"
     ;;
   start)
-    R "pgrep -f glide_link_relay.py >/dev/null && { echo 'relay already running'; exit 0; }
-       cd $DEST_DIR && nohup ./run_relay.sh $* > $DEST_DIR/relay.log 2>&1 < /dev/null &
+    R "pgrep -f '$RELAY_PAT' >/dev/null && { echo 'relay already running'; exit 0; }
+       # cd must not be chained to nohup with &&: the trailing & would then background the
+       # whole list in a subshell that holds ssh's stdout until the relay exits.
+       cd $DEST_DIR || exit 1
+       nohup ./run_relay.sh $* > $DEST_DIR/relay.log 2>&1 < /dev/null &
        sleep 4; tail -n 5 $DEST_DIR/relay.log"
     echo "Relay: $HOST:8770"
     ;;
   stop)
-    R "pkill -INT -f glide_link_relay.py && echo stopped || echo 'not running'"
+    R "pkill -INT -f '$RELAY_PAT' && echo stopped || echo 'not running'"
     ;;
   status)
-    R "pgrep -af glide_link_relay.py || echo 'relay not running'; tail -n 3 $DEST_DIR/relay.log 2>/dev/null || true"
+    R "pgrep -af '$RELAY_PAT' || echo 'relay not running'; tail -n 3 $DEST_DIR/relay.log 2>/dev/null || true"
     ;;
   log)
     R "tail -n ${1:-50} -f $DEST_DIR/relay.log"
@@ -65,8 +83,8 @@ case "$cmd" in
     R "echo -n 'boot config: '; grep -o 'config:=[^ ]*' /home/root/bringup.sh || true
        for s in glide_launch glidance-rosbag-uploader; do echo -n \"\$s: \"; systemctl is-active \$s.service || true; done
        df -h / /data | sed 1d
-       echo -n 'relay: '; pgrep -f glide_link_relay.py >/dev/null && echo running || echo stopped
-       echo -n 'dc+costmap launch: '; pgrep -f 'config:=$NAV_CFG' >/dev/null && echo running || echo stopped"
+       echo -n 'relay: '; pgrep -f '$RELAY_PAT' >/dev/null && echo running || echo stopped
+       echo -n 'dc+costmap launch: '; pgrep -f '$NAV_PAT' >/dev/null && echo running || echo stopped"
     ;;
   uploader)
     case "${1:-status}" in
@@ -90,22 +108,23 @@ case "$cmd" in
       start)
         R "set -e
            [ -f $NAV_CFG ] || python3 $DEST_DIR/make_nav_config.py --out $NAV_CFG
-           pgrep -f 'config:=$NAV_CFG' >/dev/null && { echo 'dc+costmap launch already running'; exit 0; }
+           pgrep -f '$NAV_PAT' >/dev/null && { echo 'dc+costmap launch already running'; exit 0; }
            systemctl stop glide_launch.service
-           cd $DEST_DIR && nohup bash -c '$ROSENV exec ros2 launch glide_launchers glide.launch.py rviz:=false config:=$NAV_CFG release:=true' > $DEST_DIR/nav.log 2>&1 < /dev/null &
+           cd $DEST_DIR   # separate from nohup: see the relay start comment
+           nohup bash -c '$ROSENV exec ros2 launch glide_launchers glide.launch.py rviz:=false config:=$NAV_CFG release:=true' > $DEST_DIR/nav.log 2>&1 < /dev/null &
            sleep 5; tail -n 5 $DEST_DIR/nav.log"
         echo "Launched. Nav2 starts after its launch delay; check with: $0 nav status"
         ;;
       stop)
-        R "if pkill -INT -f 'config:=$NAV_CFG'; then
-             for i in \$(seq 20); do pgrep -f 'config:=$NAV_CFG' >/dev/null || break; sleep 1; done
-             pgrep -f 'config:=$NAV_CFG' >/dev/null && { echo 'still running after 20 s; sending TERM'; pkill -TERM -f 'config:=$NAV_CFG'; sleep 3; }
+        R "if pkill -INT -f '$NAV_PAT'; then
+             for i in \$(seq 20); do pgrep -f '$NAV_PAT' >/dev/null || break; sleep 1; done
+             pgrep -f '$NAV_PAT' >/dev/null && { echo 'still running after 20 s; sending TERM'; pkill -TERM -f '$NAV_PAT'; sleep 3; }
              echo 'dc+costmap launch stopped'
            else echo 'dc+costmap launch not running'; fi"
         ;;
       status)
         R "$ROSENV
-           echo -n 'launch: '; pgrep -f 'config:=$NAV_CFG' >/dev/null && echo running || echo stopped
+           echo -n 'launch: '; pgrep -f '$NAV_PAT' >/dev/null && echo running || echo stopped
            echo -n 'glide_launch.service: '; systemctl is-active glide_launch.service || true
            echo '-- nodes:'; timeout 10 ros2 node list 2>/dev/null | grep -E 'controller_server|traversability|overhead_point|ir_filter|lifecycle' || echo '  (none of the costmap nodes)'
            echo '-- /local_costmap/costmap rate:'; timeout 8 ros2 topic hz /local_costmap/costmap 2>&1 | grep -m2 -E 'average|WARNING' || echo '  no messages in 8 s'
