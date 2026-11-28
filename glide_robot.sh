@@ -13,8 +13,13 @@
 #                                     config builds /data/glide_link/glide_alpha2_dc_nav.yaml
 #                                     on the robot (robot/make_nav_config.py); start stops
 #                                     glide_launch.service and launches that config instead;
-#                                     stop ends it and restarts the service. Nav2 gets no
-#                                     goals (goals_orchestrator off), so only the costmap runs.
+#                                     stop ends it but does NOT restart glide_launch.service
+#                                     (start that by hand if wanted). Nav2 gets no goals
+#                                     (goals_orchestrator off), so only the costmap runs.
+#   ./glide_robot.sh nav cleanup [--dry-run]
+#                                     kill ROS nodes orphaned by a nav launch that died (they
+#                                     keep using CPU and would run twice after the next start);
+#                                     nav stop does this too. Glidance's service is untouched.
 #   ./glide_robot.sh bags             list bags in /data
 #   ./glide_robot.sh pull-bags [N] [DEST]
 #                                     copy the N newest finished bags (default 1) to DEST
@@ -37,6 +42,43 @@ NAV_CFG=$DEST_DIR/glide_alpha2_dc_nav.yaml
 # (ros2 is `#!/usr/bin/env python3`; run_relay.sh execs /usr/bin/python3), the shell never does.
 NAV_PAT="^[^ ]*python[0-9.]* [^ ]*ros2 launch .*config:=$NAV_CFG"
 RELAY_PAT='^[^ ]*python[0-9.]* [^ ]*glide_link_relay[.]py'
+# Remote script for `nav cleanup` (and the end of `nav stop`): kill ROS processes left behind
+# when a nav launch dies without stopping its children (they keep running, reparented to
+# init, and a new launch would run a second copy of every node). Glidance's own stack runs
+# under glide_launch.service, i.e. in system.slice; anything started over SSH, including
+# our launch and its orphans, is in user.slice. So: user.slice processes whose command
+# line has --ros-args or a /shared/ path, minus the relay and the ros2 CLI daemon. This
+# also catches nodes started by hand over SSH (ros2 run ...). Expects NAV_PAT and DRY.
+ORPHAN_SH='
+if pgrep -f "$NAV_PAT" >/dev/null; then
+  echo "nav launch is running; its nodes are not orphans. Use: nav stop"; exit 1
+fi
+list_orphans() {
+  for d in /proc/[0-9]*; do
+    p=${d#/proc/}
+    [ "$p" = "$$" ] && continue
+    grep -q user.slice "$d/cgroup" 2>/dev/null || continue
+    cmd=$(tr "\0" " " < "$d/cmdline" 2>/dev/null)
+    case "$cmd" in
+      ""|*glide_link_relay*|*ros2cli.daemon*) ;;
+      *--ros-args*|/shared/*|*" /shared/"*) echo "$p $cmd" ;;
+    esac
+  done
+}
+orphans=$(list_orphans)
+if [ -z "$orphans" ]; then echo "no orphaned ROS processes"; exit 0; fi
+echo "$orphans" | cut -c1-120
+n=$(echo "$orphans" | wc -l)
+if [ "$DRY" = 1 ]; then echo "$n orphaned process(es); dry run, nothing killed"; exit 0; fi
+pids=$(echo "$orphans" | cut -d" " -f1)
+kill -TERM $pids 2>/dev/null
+for i in $(seq 10); do
+  alive=""; for p in $pids; do [ -d /proc/$p ] && alive="$alive $p"; done
+  [ -z "$alive" ] && break; sleep 1
+done
+[ -n "$alive" ] && { echo "still alive after 10 s, sending KILL:$alive"; kill -KILL $alive 2>/dev/null; }
+echo "stopped $n orphaned process(es)"
+'
 HERE=$(cd "$(dirname "$0")" && pwd)
 SSH_OPTS=(-o ControlMaster=auto -o "ControlPath=$HOME/.ssh/glide-%r@%h:%p" -o ControlPersist=10m
           -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new)
@@ -121,6 +163,11 @@ case "$cmd" in
              pgrep -f '$NAV_PAT' >/dev/null && { echo 'still running after 20 s; sending TERM'; pkill -TERM -f '$NAV_PAT'; sleep 3; }
              echo 'dc+costmap launch stopped'
            else echo 'dc+costmap launch not running'; fi"
+        # A launch killed with TERM (or one that died on its own) can leave nodes behind.
+        R "NAV_PAT='$NAV_PAT'; DRY=0; $ORPHAN_SH" || true
+        ;;
+      cleanup)
+        R "NAV_PAT='$NAV_PAT'; DRY=$([ "${2:-}" = --dry-run ] && echo 1 || echo 0); $ORPHAN_SH"
         ;;
       status)
         R "$ROSENV
@@ -133,7 +180,7 @@ case "$cmd" in
       log)
         R "tail -n ${2:-50} -f $DEST_DIR/nav.log"
         ;;
-      *) echo "nav config|start|stop|status|log"; exit 2 ;;
+      *) echo "nav config|start|stop|status|log|cleanup [--dry-run]"; exit 2 ;;
     esac
     ;;
   bags)
@@ -154,5 +201,5 @@ case "$cmd" in
     ssh "${SSH_OPTS[@]}" "root@$HOST"
     ;;
   *)
-    sed -n '2,28p' "$0"; exit 2 ;;
+    sed -n '2,33p' "$0"; exit 2 ;;
 esac
