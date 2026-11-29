@@ -65,8 +65,15 @@ SOURCES: tuple[LabelSource, ...] = (
     # Up-camera videos from Drive: 07-10, 07-14, 11-21 08-27-30 and 11-23 01-19-36
     # (the last at every 3rd frame).
     LabelSource(MODEL_TESTS / "data/frames_videos", MODEL_TESTS / "outputs/autolabel/videos_up"),
+    # The seven 11-25 bags (nav mode, ~5 fps up camera; lab, lecture hall, lobby,
+    # classroom, hallways), up camera. Frames logged < 0.1 s apart share a file name, so
+    # only one of each such pair was kept (1131 of 1620 frames).
+    LabelSource(MODEL_TESTS / "data/frames_1125_up", MODEL_TESTS / "outputs/autolabel/bag_1125_up"),
 )
-VAL_RECORDINGS: tuple[str, ...] = ("rosbag2_alpha_033_2026-11-22_04-59-27",)
+# 11-22: a building the training data never saw. 11-25 23-29-23: a classroom full of
+# chairs, from the same session as the other 11-25 training bags.
+VAL_RECORDINGS: tuple[str, ...] = ("rosbag2_alpha_033_2026-11-22_04-59-27",
+                                   "rosbag2_alpha_033_2026-11-25_23-29-23")
 
 # Rules for leaving frames out of training; see the "Pre-processing" tab of the issue
 # tracking doc (PP-1 and on).
