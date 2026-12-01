@@ -24,6 +24,8 @@
 #   ./glide_robot.sh pull-bags [N] [DEST]
 #                                     copy the N newest finished bags (default 1) to DEST
 #                                     (default ./data/bags)
+#   ./glide_robot.sh pull-bag NAME [DEST]
+#                                     copy one bag by name, e.g. rosbag2_alpha_033_2026-11-25_22-59-16
 #   ./glide_robot.sh ssh              interactive shell on the robot
 #
 # Run deploy again after changing anything in robot/.
@@ -218,9 +220,22 @@ case "$cmd" in
       du -sh "$dest/$b"
     done
     ;;
+  pull-bag)
+    b=${1:?usage: pull-bag NAME [DEST]   (NAME as listed by: $0 bags)}
+    b=${b#/data/}; b=${b%/}
+    dest=${2:-$HERE/data/bags}; mkdir -p "$dest"
+    case "$(R "[ -d /data/$b ] || echo missing; [ -f /data/$b/metadata.yaml ] || echo unfinished")" in
+      *missing*) echo "no bag /data/$b on the robot (see $0 bags)"; exit 1 ;;
+      *unfinished*) echo "warning: $b has no metadata.yaml (still recording, or cut off by a power loss);" \
+                         "its last .mcap may be incomplete" ;;
+    esac
+    echo "pulling $b -> $dest/$b"
+    R "tar -C /data -cf - $b" | tar -C "$dest" -xf -
+    du -sh "$dest/$b"
+    ;;
   ssh)
     ssh "${SSH_OPTS[@]}" "root@$HOST"
     ;;
   *)
-    sed -n '2,33p' "$0"; exit 2 ;;
+    sed -n '2,35p' "$0"; exit 2 ;;
 esac
