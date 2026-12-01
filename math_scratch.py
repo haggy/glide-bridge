@@ -6,28 +6,10 @@ import math
 import json
 from pathlib import Path
 from src.nav.dev_sample import DevSample, load
-from src.model.bev import bev, UpFrame
-
-def rot_matrix(theta_rad):
-    c, s = np.cos(theta_rad), np.sin(theta_rad)
-    return np.array([
-        [c, s], 
-        [-s, c]
-    ])
-
-def wrap_yaw(yaw):
-    # Returns yaw wrapped to (-pi, pi]
-    return math.atan2(math.sin(yaw), math.cos(yaw))
-
-def map_pose_to_grid(pose_xy_yaw: npt.NDArray[np.float32], origin_xy: npt.NDArray[np.float32], resolution: float) -> npt.NDArray[np.float32]:
-    return (pose_xy_yaw[:2] - origin_xy) / resolution
+from src.model.bev import bev, UpFrame, XLIM, YLIM, CELL
+from src.nav.synthetic_costmap import CAM_IN_BASE
 
 
-
-def translate_2d(points: npt.NDArray[np.int32], pose_x: float, pose_y: float, pose_yaw: float) -> npt.NDArray[np.int32]:
-    R = rot_matrix(wrap_yaw(pose_yaw))
-    T = np.array([pose_x, pose_y])
-    return (points @ R) + T
 
 def plot_all(s: DevSample, bev_heat: npt.NDArray[np.float32], costmap: npt.NDArray[np.int8]) -> None:
     """Show the BEV heatmap and the costmap side by side in a matplotlib window.
@@ -103,15 +85,122 @@ def plot_all(s: DevSample, bev_heat: npt.NDArray[np.float32], costmap: npt.NDArr
     plt.show()
 
 
-def map_2d_to_pose(
+def rot_matrix(theta_rad):
+    c, s = np.cos(theta_rad), np.sin(theta_rad)
+    return np.array([
+        [c, s], 
+        [-s, c]
+    ])
+
+
+def wrap_yaw(yaw):
+    # Returns yaw wrapped to (-pi, pi]
+    return math.atan2(math.sin(yaw), math.cos(yaw))
+
+
+def map_pose_to_grid(pose_xy_yaw: npt.NDArray[np.float32], origin_xy: npt.NDArray[np.float32], resolution: float) -> npt.NDArray[np.float32]:
+    return (pose_xy_yaw[:2] - origin_xy) / resolution
+
+
+
+def translate_2d(points: npt.NDArray[np.int32], pose_x: float, pose_y: float, pose_yaw: float) -> npt.NDArray[np.int32]:
+    R = rot_matrix(wrap_yaw(pose_yaw))
+    T = np.array([pose_x, pose_y])
+    return (points @ R) + T
+
+
+def bev_to_odom(
         mat_2d: npt.NDArray[np.any], 
-        s: DevSample
-    ) -> npt.NDArray[np.int32]:
+        s: DevSample,
+        skip_rotation: bool = False
+    ) -> npt.NDArray[np.float64]:
+    """
+    Converts BEV coordinates into Robot/ODOM coordinates
+    """
+
+    # The indices returned here are already in (metres * resolution) format
     indices = np.indices(mat_2d.shape).reshape(2, -1)
-    indices_t = translate_2d(indices.T, *s.pose).T  # Indices returned in meters
-    # Convert to actual points based on the resolution
-    indices_t = indices_t / s.resolution
-    return np.floor(indices_t).astype(np.int32)
+
+    # shift by the camera position (bottom middle which is +XLIM[0], +YLIM[0])
+    # and add the center-cell offset for x (all converted to proper cell resolution)
+    x_lim = math.floor(XLIM[0] / s.resolution)
+    y_lim = math.floor(YLIM[0] / s.resolution)
+    indices[0] = (x_lim + indices[0] + 0.5)
+    indices[1] = (y_lim + indices[1])
+
+    # Now we need to convert BEV forward to robot forward in base footprint
+    # i.e. The swap converts BEV coordinates (x = right, y = forward) 
+    # into the robot's frame (x = forward, y = left)
+    # BEV is in the direction of:
+    #   forward: +y right: +x left: -x up: height
+    # Costmap/base footprint is ROS (REP-103 format)
+    #   forward: +x right: -y left: +y up: +z
+    x_orig = indices[0].copy()
+    cam_x, cam_y = CAM_IN_BASE[0] / s.resolution, CAM_IN_BASE[1] / s.resolution
+    indices[0] = indices[1] + cam_x
+    indices[1] = -x_orig + cam_y
+
+    (p_x, p_y), p_yaw = s.pose[:2] / s.resolution, s.pose[2]
+    
+    if skip_rotation:
+        p_yaw = 0.0
+    
+    indices_t = translate_2d(indices.T, p_x, p_y, p_yaw).T
+
+    return indices_t
+
+
+def odom_to_costmap(
+        mat_2d: npt.NDArray[np.any], 
+        s: DevSample,
+    ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.int32]]:
+
+    # Map the localized coords back into MxM square coords (ex. 200x200 (0, 0) ... (199, 199)) 
+    robot_x, robot_y = (s.pose[:2] - s.origin) / s.resolution
+    mat_2d[0] = np.floor(mat_2d[0] - robot_x)
+    mat_2d[1] = np.floor(mat_2d[1] - robot_y)
+
+
+def bev2costmap(
+        bev: npt.NDArray[np.float64], 
+        costmap: npt.NDArray[np.int8],
+        s: DevSample
+    ) -> npt.NDArray[np.int8]:
+    """
+    Given a BEV and robot pose and offsets, computes a costmap "mask" 
+
+    Returns:
+        (CMAP, CMAP) Array with 1 signifying sittable cells
+    """
+    # BEV cells -> camera-centred cells (x right, y forward)
+    # NOTE: BEV cells are already cell resolution so anything in metres
+    # needs to be converted
+    bev_cols, bev_rows = np.indices(bev.shape, dtype=np.int32).reshape(2, -1)
+    res = s.resolution
+
+    x_b = XLIM[0] / res + bev_cols + 0.5  # 0.5 is a half-cell offset
+    y_b = YLIM[0] / res + bev_rows
+
+    # swap to robot frame (x forward, y left) and add the camera offset (cells)
+    # BEV left: -x -- Base footprint: -y
+    # BEV forward: +y -- Base Forward: +x
+    cam_x, cam_y = CAM_IN_BASE[0] / res, CAM_IN_BASE[1] / res
+    x_b_orig = x_b.copy()
+    x_b = y_b + cam_x
+    y_b = -x_b_orig + cam_y
+
+    # rotate by yaw (unitless, unchanged by scale) and translate by pose - origin (in cells)
+    trans_x, trans_y = (s.pose[:2] - s.origin) / res
+    yaw = s.pose[2]
+    x_c, y_c = translate_2d(np.vstack([x_b, y_b]).T, trans_x, trans_y, yaw).T
+
+    # Floor them so we can index directly 
+    x_c, y_c = np.floor(np.vstack([x_c, y_c])).astype(int)
+
+    row_ok = (x_c < costmap.shape[0])
+    col_ok = (y_c < costmap.shape[1])
+
+
 
 if __name__ == "__main__":
     
@@ -130,10 +219,6 @@ if __name__ == "__main__":
     bev_heat = bev_heat[0]
     costmap = s.occupancy
 
-    # bev_rot = ndi.rotate(bev_heat, angle=np.degrees(s.pose[2]))
+    heat_costmap_mask = bev2costmap(bev_heat, s)
 
-    plot_all(s, bev_heat, costmap)
-    # bev2cost = translate_2d(xy_points, *pose_xy_yaw)
-
-    # print(f"In grid cells: {np.round(bev2cost)}")
-    # print(f"In meters: {np.round(bev2cost) * 0.05}")
+    # plot_all(s, bev_heat, costmap)
