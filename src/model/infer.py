@@ -137,6 +137,31 @@ def bev_image(frame: UpFrame, heat: np.ndarray, floor: float = 0.05) -> tuple[np
         ``"fit"`` or ``"nominal"`` (see :func:`src.model.bev.up_floor`).
     """
     bev_rgb, (bev_h,), how = bev(frame, [heat])
+    return render_bev(bev_rgb, bev_h, floor), how
+
+
+def render_bev(bev_rgb: np.ndarray, bev_h: np.ndarray, floor: float = 0.05) -> np.ndarray:
+    """Draw :func:`src.model.bev.bev` output as the RGB image :func:`bev_image` returns.
+
+    Parameters
+    ----------
+    bev_rgb : np.ndarray
+        (ny, nx, 3) float scene colour in [0, 1], NaN where empty.
+    bev_h : np.ndarray
+        (ny, nx) float heat in [0, 1], NaN where empty.
+    floor : float
+        Heat below this isn't drawn.
+
+    Returns
+    -------
+    np.ndarray
+        (ny, nx, 3) uint8, forward up; see :func:`bev_image`.
+
+    Notes
+    -----
+    Split out so a caller that also needs the raw BEV heat (the viewer's costmap row)
+    projects the frame once.
+    """
     seen = ~np.isnan(bev_rgb).any(-1)
     gray: np.ndarray = np.where(seen, np.nan_to_num(bev_rgb.mean(-1)) * 0.45 + 0.2, 0.12)
     img: np.ndarray = np.repeat(gray[..., None], 3, -1)
@@ -153,7 +178,7 @@ def bev_image(frame: UpFrame, heat: np.ndarray, floor: float = 0.05) -> tuple[np
     cx = int(-XLIM[0] / CELL)
     tri = np.array([[cx, ny - 1], [cx - 6, ny - 1], [cx, ny - 12], [cx + 6, ny - 1]], np.int32)
     cv2.fillPoly(img, [tri], (0, 255, 255))
-    return img, how
+    return img
 
 
 if __name__ == "__main__":

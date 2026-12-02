@@ -8,7 +8,11 @@ which runs on every received color frame of both cameras. With ``--affordance`` 
 row is replaced by the affordance model (:mod:`src.model.infer`): on the left, the up
 camera's color with the predicted sittability heatmap overlaid; on the right, the
 bird's-eye view of that heatmap, projected with the up camera's depth (forward up,
-1 m grid, camera = cyan triangle at the bottom). Each panel updates
+1 m grid, camera = cyan triangle at the bottom). With ``--costmap`` as well, a row
+below shows ``/local_costmap/costmap`` (left) and the same costmap after
+:func:`src.model.bev.bev2costmap` (right), its hot cells in cyan, both with the robot
+at the ``/odom`` pose nearest the depth frame (red circle + heading arrow; odom +y up).
+Each panel updates
 independently whenever its own topic delivers a frame. This
 is the consumer end of the pipeline and the visual check for it: if each panel shows
 frames in order at its camera's rate with low latency, the pub/sub path works.
@@ -25,6 +29,7 @@ Examples
     python -m glide_bridge.ros.viewer --no-detections     # skip the detection row
     python -m glide_bridge.ros.viewer --affordance        # heatmap + BEV row, newest best.pt
     python -m glide_bridge.ros.viewer --affordance data/runs/RUN/best.pt
+    python -m glide_bridge.ros.viewer --affordance --costmap   # + costmap row (needs /odom)
     python -m glide_bridge.ros.viewer --record data/videos/window.mp4   # also save video
     python -m glide_bridge.ros.viewer --headless --record out.mp4       # offscreen video
 
@@ -41,6 +46,7 @@ frames sampled across the run.
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import threading
 import time
@@ -55,10 +61,17 @@ from ..topics import CameraStream
 from . import DEFAULT_STREAMS, GLIDE_STREAMS
 
 CAMERA_LABELS: dict[str, str] = {"up": "forward (up)", "down": "downward"}
+ODOM_TOPIC: str = "/odom"
+COSTMAP_TOPIC: str = "/local_costmap/costmap"
 # Top to bottom. "detections" and "affordance" are derived in the viewer, not robot topics.
-KIND_ROWS: tuple[str, ...] = ("color", "depth", "detections", "affordance", "mono", "labels")
+KIND_ROWS: tuple[str, ...] = ("color", "depth", "detections", "affordance", "costmap",
+                               "mono", "labels")
 PSEUDO_LABELS: dict[str, str] = {"up_heatmap": "forward (up) sittability heatmap",
-                                 "up_bev": "bird's-eye view of the heatmap (from up depth)"}
+                                 "up_bev": "bird's-eye view of the heatmap (from up depth)",
+                                 "costmap": "local costmap",
+                                 "costmap_heat": "costmap + BEV hot cells (cyan)"}
+# Pseudo-streams that aren't tied to a camera column: name -> fixed column.
+PSEUDO_COLS: dict[str, int] = {"costmap": 0, "costmap_heat": 1}
 
 
 def detection_stream(source: CameraStream) -> CameraStream:
@@ -188,10 +201,13 @@ def grid_layout(streams: Sequence[CameraStream]) -> tuple[dict[str, tuple[int, i
     Notes
     -----
     A ``<camera>_bev`` stream goes one column right of its camera (the BEV sits next to
-    the heatmap it projects), adding a column if needed.
+    the heatmap it projects), adding a column if needed. Streams in
+    :data:`PSEUDO_COLS` (the costmap row) take their fixed column.
     """
     cams: list[str] = []
     for s in streams:
+        if s.name in PSEUDO_COLS:
+            continue
         cam = s.name.partition("_")[0] if s.name.partition("_")[2] else s.name
         if cam not in cams:
             cams.append(cam)
@@ -200,6 +216,11 @@ def grid_layout(streams: Sequence[CameraStream]) -> tuple[dict[str, tuple[int, i
     cells: dict[str, tuple[int, int]] = {}
     n_cols = len(cams)
     for s in streams:
+        if s.name in PSEUDO_COLS:
+            col = PSEUDO_COLS[s.name]
+            n_cols = max(n_cols, col + 1)
+            cells[s.name] = (kinds.index(s.kind), col)
+            continue
         cam = s.name.partition("_")[0] if s.name.partition("_")[2] else s.name
         col = cams.index(cam) + (1 if s.name.endswith("_bev") else 0)
         n_cols = max(n_cols, col + 1)
@@ -420,6 +441,11 @@ class AffordanceWorker:
         AffordGlide checkpoint.
     heat_out, bev_out : StreamMonitor
         Receive the overlay and BEV images (``rgb8``), stamped with the color frame.
+    cost_out, cost_heat_out : StreamMonitor, optional
+        If given, receive the costmap and the costmap after
+        :func:`src.model.bev.bev2costmap` (``rgb8``, from
+        :func:`src.nav.costmap_view.costmap_image`), once the worker has a costmap
+        (:meth:`set_costmap`) and odometry (:meth:`add_odom`).
 
     Notes
     -----
@@ -429,16 +455,29 @@ class AffordanceWorker:
     nearest in header stamp (the up camera's depth often lags color by 33-65 ms) and
     needs the color ``CameraInfo`` for the BEV; until then only the overlay is shown.
     One update costs ~20 ms (model, GPU) + ~150 ms (BEV floor fit and projection).
+
+    For the costmap row the BEV heat is placed with the ``/odom`` pose and the costmap
+    (with its own origin) whose stamps are nearest the depth frame's, so both panels
+    show one moment. Nearest, not newest: the robot's recorder logged camera frames
+    0.3-4 s after capture but odom and costmaps within ~0.1 s, so on a replay the newest
+    costmap is seconds ahead of the depth frame being processed.
     """
 
-    def __init__(self, ckpt: Path, heat_out: StreamMonitor, bev_out: StreamMonitor) -> None:
+    def __init__(self, ckpt: Path, heat_out: StreamMonitor, bev_out: StreamMonitor,
+                 cost_out: StreamMonitor | None = None,
+                 cost_heat_out: StreamMonitor | None = None) -> None:
         from src.model.infer import HeatmapPredictor
         self.predict = HeatmapPredictor(ckpt)
         self.predict(np.zeros((360, 640, 3), np.uint8))     # warm up before frames arrive
         self.heat_out, self.bev_out = heat_out, bev_out
+        self.cost_out, self.cost_heat_out = cost_out, cost_heat_out
         self._color: tuple[float, np.ndarray] | None = None
         self._depth: deque[tuple[float, np.ndarray]] = deque(maxlen=12)
         self._k: np.ndarray | None = None
+        # (stamp s, (3,) x m, y m, yaw rad); odom is ~10 Hz, x rate on replay
+        self._odom: deque[tuple[float, np.ndarray]] = deque(maxlen=400)
+        # (stamp s, (H, W) int8 occupancy, (2,) origin m, resolution m); ~5 Hz, 20 KB each
+        self._costmaps: deque[tuple[float, np.ndarray, np.ndarray, float]] = deque(maxlen=60)
         self._cv = threading.Condition()
         self._stop = False
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -468,9 +507,22 @@ class AffordanceWorker:
         with self._cv:
             self._k = k
 
+    def add_odom(self, stamp: float, pose: np.ndarray) -> None:
+        """Robot pose in odom: (3,) x (m), y (m), yaw (rad, CCW from +x)."""
+        with self._cv:
+            self._odom.append((stamp, pose))
+
+    def set_costmap(self, stamp: float, occupancy: np.ndarray, origin: np.ndarray,
+                    resolution: float) -> None:
+        """Costmap: (H, W) int8 OccupancyGrid values, cell [0, 0] corner (m), m/cell."""
+        with self._cv:
+            self._costmaps.append((stamp, occupancy, origin, resolution))
+
     def _run(self) -> None:
-        from src.model.bev import UpFrame
-        from src.model.infer import bev_image, overlay
+        from src.model.bev import CELL, HEAT_PLACEHOLDER_VAL, UpFrame, bev, bev2costmap
+        from src.model.infer import overlay, render_bev
+        from src.nav.costmap_view import costmap_image
+        warned = False
         while True:
             with self._cv:
                 while self._color is None and not self._stop:
@@ -481,12 +533,32 @@ class AffordanceWorker:
                 self._color = None
                 depth = min(self._depth, key=lambda d: abs(d[0] - stamp), default=None)
                 k = self._k
+                costmap = odom = None
+                if depth is not None:
+                    costmap = min(self._costmaps, key=lambda c: abs(c[0] - depth[0]),
+                                  default=None)
+                    odom = min(self._odom, key=lambda o: abs(o[0] - depth[0]), default=None)
             heat: np.ndarray = self.predict(rgb)                   # (H, W) in [0, 1]
             self.heat_out.add(overlay(rgb, heat), "rgb8", stamp)
-            if depth is not None and k is not None and depth[1].shape == rgb.shape[:2]:
-                frame = UpFrame(0.0, rgb, depth[1], k, depth[0] - stamp)
-                img, _ = bev_image(frame, heat)
-                self.bev_out.add(img, "rgb8", stamp)
+            if depth is None or k is None or depth[1].shape != rgb.shape[:2]:
+                continue
+            frame = UpFrame(0.0, rgb, depth[1], k, depth[0] - stamp)
+            bev_rgb, (bev_heat,), _ = bev(frame, [heat])
+            self.bev_out.add(render_bev(bev_rgb, bev_heat), "rgb8", stamp)
+            if self.cost_out is None or costmap is None or odom is None:
+                continue
+            _, occ, origin, res = costmap
+            if abs(res - CELL) > 1e-6:
+                if not warned:
+                    print(f"costmap resolution {res} m != BEV cell {CELL} m; "
+                          f"bev2costmap needs them equal, skipping", file=sys.stderr)
+                    warned = True
+                continue
+            pose = odom[1]
+            altered = bev2costmap(bev_heat, occ.copy(), res, pose, origin)
+            hot: np.ndarray = altered == HEAT_PLACEHOLDER_VAL             # (H, W) bool
+            self.cost_out.add(costmap_image(occ, origin, res, pose), "rgb8", stamp)
+            self.cost_heat_out.add(costmap_image(occ, origin, res, pose, hot), "rgb8", stamp)
 
 
 def build_window(monitors: Sequence[StreamMonitor], depth_max: float,
@@ -575,12 +647,19 @@ def parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str
     p.add_argument("--affordance", nargs="?", const="latest", default=None, metavar="CKPT",
                    help="replace the detection row with the affordance heatmap (left) and "
                         "its BEV (right); CKPT defaults to the newest data/runs/*/best.pt")
+    p.add_argument("--costmap", action="store_true",
+                   help="with --affordance: add a row with /local_costmap/costmap (left) "
+                        "and it with the BEV's hot cells marked (right); needs /odom")
     return p.parse_known_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point: ``python -m glide_bridge.ros.viewer [options]``."""
     args, ros_args = parse_args(argv if argv is not None else sys.argv[1:])
+    if args.costmap and args.affordance is None:
+        print("--costmap needs --affordance (it marks the affordance BEV's hot cells)",
+              file=sys.stderr)
+        return 2
     if args.headless:
         matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -609,7 +688,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                                     args.thumbs),
                       StreamMonitor(CameraStream("up_bev", up_d.base_topic, "affordance"),
                                     args.thumbs)]
-        worker = AffordanceWorker(ckpt, *affordance)
+        costmap_row: list[StreamMonitor] = []
+        if args.costmap:
+            costmap_row = [StreamMonitor(CameraStream(name, COSTMAP_TOPIC, "costmap"),
+                                         args.thumbs) for name in ("costmap", "costmap_heat")]
+        worker = AffordanceWorker(ckpt, *affordance, *costmap_row)
+        affordance += costmap_row
     elif not args.no_detections:
         from src.img_processing.obj_detection import ObjectDetection
         detector = ObjectDetection()
@@ -653,9 +737,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                 CameraInfo, up_c.info_topic,
                 lambda msg: worker.set_k(np.array(msg.k, float).reshape(3, 3)),
                 qos_profile_sensor_data)
+        if args.costmap:
+            from nav_msgs.msg import OccupancyGrid, Odometry
+            from rclpy.qos import QoSProfile
+
+            def on_odom(msg: Odometry) -> None:
+                q = msg.pose.pose.orientation
+                yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y ** 2 + q.z ** 2))
+                p = msg.pose.pose.position
+                worker.add_odom(stamp_to_sec(msg.header.stamp), np.array([p.x, p.y, yaw]))
+
+            def on_costmap(msg: OccupancyGrid) -> None:
+                occ: np.ndarray = np.asarray(msg.data, np.int8).reshape(
+                    msg.info.height, msg.info.width)                    # row = y, col = x
+                o = msg.info.origin.position
+                worker.set_costmap(stamp_to_sec(msg.header.stamp), occ,
+                                   np.array([o.x, o.y]), float(msg.info.resolution))
+
+            # Best effort accepts both reliable and best-effort odom publishers; the
+            # costmap is reliable (Nav2 and the replay), and a volatile reliable
+            # subscription also matches Nav2's transient-local publisher.
+            node.create_subscription(Odometry, ODOM_TOPIC, on_odom, qos_profile_sensor_data)
+            node.create_subscription(OccupancyGrid, COSTMAP_TOPIC, on_costmap,
+                                     QoSProfile(depth=2))
         worker.start()
         node.get_logger().info(f"affordance: {up_c.base_topic} + {up_d.base_topic} "
-                               f"+ {up_c.info_topic}")
+                               f"+ {up_c.info_topic}"
+                               + (f" + {ODOM_TOPIC} + {COSTMAP_TOPIC}" if args.costmap else ""))
     executor = SingleThreadedExecutor()
     executor.add_node(node)
 
