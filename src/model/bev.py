@@ -33,11 +33,13 @@ lags color by 33-65 ms, so moving frames can be off by a few cm.
 
 from __future__ import annotations
 
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import numpy.typing as npt
 from mcap.reader import make_reader
 from mcap_ros2.decoder import DecoderFactory
 
@@ -52,6 +54,12 @@ YLIM: tuple[float, float] = (0.0, 10.0)    # m, forward
 CELL: float = 0.05                         # m
 MAX_RANGE: float = 10.0                    # m; atrium seats in 11-22 sit 5-10 m away
 NOMINAL_FLOOR: tuple[float, float] = (-7.5, 0.67)   # (pitch down deg, camera height m)
+# URDF chain (glide_alpha_base.urdf.xacro): stem pitched back 0.85 rad from the base top,
+# cameras ~0.30 m up the stem -> ~0.5 m behind the wheel axle, ~0.63-0.67 m high.
+CAM_IN_BASE: tuple[float, float] = (-0.50, 0.0)
+# Marks costmap cells bev2costmap found hot (sittable). Must fit int8 (-128..127) and not
+# clash with OccupancyGrid values (-1, 0..100).
+HEAT_PLACEHOLDER: int = -100
 
 
 @dataclass
@@ -239,3 +247,132 @@ if __name__ == "__main__":
     out = REPO_ROOT / "data/plots/bev_up.png"
     fig.savefig(out, dpi=90)
     print(f"saved {out}")
+
+
+def wrap_yaw(yaw):
+    # Returns yaw wrapped to (-pi, pi]
+    return math.atan2(math.sin(yaw), math.cos(yaw))
+
+
+def rot_matrix(theta_rad):
+    c, s = np.cos(theta_rad), np.sin(theta_rad)
+    return np.array([
+        [c, s], 
+        [-s, c]
+    ])
+
+
+def translate_2d(points: npt.NDArray[np.int32], pose_x: float, pose_y: float, pose_yaw: float) -> npt.NDArray[np.int32]:
+    R = rot_matrix(wrap_yaw(pose_yaw))
+    T = np.array([pose_x, pose_y])
+    return (points @ R) + T
+
+
+def bev2costmap(
+        bev: npt.NDArray[np.float64], 
+        costmap: npt.NDArray[np.int8],
+        cell_resolution: float,
+        robot_pose: npt.NDArray[np.float64],
+        origin: npt.NDArray[np.float64],
+        heat_placeholder: int = HEAT_PLACEHOLDER,
+    ) -> npt.NDArray[np.int8]:
+    """Mark the costmap cells under hot BEV cells with :data:`HEAT_PLACEHOLDER`.
+
+    Every BEV cell centre is moved camera frame -> base_footprint -> odom -> costmap
+    cell; cells whose heat is >= :data:`HEAT_PLACEHOLDER` and that land inside the costmap are marked.
+
+    Parameters
+    ----------
+    bev : np.ndarray
+        (ny, nx) float BEV heat in [0, 1], NaN where empty, from
+        :func:`src.model.bev.bev`. Camera-aligned: row = forward (y), col = right (x),
+        covering ``XLIM`` x ``YLIM`` m with the camera at (x, y) = (0, 0).
+    costmap : np.ndarray
+        (H, W) int8 OccupancyGrid values, row = odom y, col = odom x. **Modified in
+        place** and returned; pass a copy to keep the original.
+    cell_resolution : float
+        Cell size, m. Must equal the BEV's ``CELL`` (both 0.05 m); the whole
+        transform runs in cell units.
+    robot_pose : np.ndarray
+        (3,) robot pose in odom: x (m), y (m), yaw (rad, CCW from +x, may be unwrapped).
+        Take it at the depth stamp, when the BEV points were measured.
+    origin : np.ndarray
+        (2,) odom position (m) of the corner of costmap cell [0, 0], from the same
+        costmap message.
+
+    Returns
+    -------
+    np.ndarray
+        ``costmap`` with hot cells set to :data:`HEAT_PLACEHOLDER`.
+
+    Notes
+    -----
+    All lengths are divided by ``res = cell_resolution`` so the chain is in cells
+    (angles don't scale). For BEV cell (row, col):
+
+    1. Cell centre, camera frame (x right, y forward)::
+
+           x_b = XLIM[0] / res + col + 0.5
+           y_b = YLIM[0] / res + row + 0.5
+
+    2. Swap to base_footprint (REP-103: x forward, y left) and add the camera
+       mount offset ``CAM_IN_BASE`` (already in base_footprint, so not swapped)::
+
+           bx = y_b + CAM_IN_BASE[0] / res
+           by = -x_b + CAM_IN_BASE[1] / res
+
+    3. Rotate by yaw and translate by the robot's costmap cell::
+
+           [cx]   [cos yaw  -sin yaw] [bx]   [(pose_x - origin_x) / res]
+           [cy] = [sin yaw   cos yaw] [by] + [(pose_y - origin_y) / res]
+
+    4. ``col = floor(cx)``, ``row = floor(cy)``; keep ``0 <= col < W``,
+       ``0 <= row < H``.
+
+    ``CAM_IN_BASE`` is the hand-set (-0.50, 0) m; the TF chain in the dev sample
+    gives (-0.454, -0.031) m. The heat threshold (0.6) is fixed for now.
+    """
+    # BEV cells -> camera-centred cells (x right, y forward)
+    # NOTE: BEV cells are already cell resolution so anything in metres
+    # needs to be converted
+    bev_rows, bev_cols = np.indices(bev.shape, dtype=np.int32).reshape(2, -1)
+    res = cell_resolution
+
+    #  a BEV cell isn't a point. 
+    # Row r stands for everything from r·0.05 to (r+1)·0.05 m ahead of the camera. 
+    # When you send one point per cell through the transform, the fairest 
+    # choice is the middle of that range which is why we add the offset here
+    x_b = XLIM[0] / res + bev_cols + 0.5
+    y_b = YLIM[0] / res + bev_rows + 0.5
+
+    # swap to robot frame (x forward, y left) and add the camera offset (cells)
+    # BEV left: -x -- Base footprint: -y
+    # BEV forward: +y -- Base Forward: +x
+    cam_x, cam_y = CAM_IN_BASE[0] / res, CAM_IN_BASE[1] / res
+    x_b_orig = x_b.copy()
+    x_b = y_b + cam_x
+    y_b = -x_b_orig + cam_y
+
+    # For future me: Even though the world coordinates are basically limitless, the 
+    # origin continues to update with the pose, which bounds the costmap to a well
+    # defined size and can only shift the x/y points by a few cells (usually)
+    # The following transform handles that small transform correction and rotates
+    # all the points by the heading (yaw) of the robot.
+    # The result is a BEV heatmap where the points are aligned with the robot offset
+    # from the origin, and rotated to match the heading of the bot
+    pose = robot_pose
+    trans_x, trans_y = (pose[:2] - origin) / res
+    yaw = pose[2]
+    x_c, y_c = translate_2d(np.vstack([x_b, y_b]).T, trans_x, trans_y, yaw).T
+
+    # Floor them so we can index directly 
+    x_c, y_c = np.floor(np.vstack([x_c, y_c])).astype(int)
+
+    w_H, w_W = costmap.shape
+    bounds_ok = (y_c >= 0) & (y_c <= w_H) & (x_c >= 0) & (x_c <= w_W)
+    bev_flat = bev.flatten()
+
+    hot = np.isfinite(bev_flat) & (bev_flat >= 0.6) & bounds_ok
+    costmap[y_c[hot], x_c[hot]] = heat_placeholder
+
+    return costmap

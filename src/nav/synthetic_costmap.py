@@ -74,7 +74,7 @@ from mcap.reader import make_reader
 from mcap_ros2.decoder import DecoderFactory
 
 from glide_bridge.mcap_utils import image_to_numpy, mcap_files, stamp_ns
-from src.model.bev import fit_floor, to_points
+from src.model.bev import CAM_IN_BASE, fit_floor, to_points
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 OUT_ROOT: Path = REPO_ROOT / "data/synthetic"
@@ -112,9 +112,6 @@ class CameraModel:
     height_ok: tuple[float, float] = (0.55, 0.85)
 
 
-# URDF chain (glide_alpha_base.urdf.xacro): stem pitched back 0.85 rad from the base top,
-# cameras ~0.30 m up the stem -> ~0.5 m behind the wheel axle, ~0.63-0.67 m high.
-CAM_IN_BASE: tuple[float, float] = (-0.50, 0.0)
 CAMERAS: tuple[CameraModel, ...] = (
     CameraModel("up", "/camera_up/depth/image_raw_rfps", "/camera_up/depth/camera_info",
                 CAM_IN_BASE, nominal=(-7.5, 0.67), pitch_ok=(-20.0, 5.0)),
