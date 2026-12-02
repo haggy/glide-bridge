@@ -36,12 +36,41 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import torch
-import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import Dataset
 
-from src.model.main import PAD_VALUE, STRIDE
+# Torch is only needed by pad_to_stride and SeatHeatmapDataset (training). The label code
+# above them (SOURCES, FrameLabel, usable_labels, ...) is plain numpy, and src.nav imports
+# it in environments without torch: the uv env skips the `model` group on Intel Macs,
+# which have no current PyTorch wheels. src.model.main imports torch and ultralytics too.
+_TORCH_IMPORT_ERROR: ModuleNotFoundError | None = None
+try:
+    import torch
+    import torch.nn.functional as F
+    from torch.utils.data import Dataset
+
+    from src.model.main import PAD_VALUE, STRIDE
+except ModuleNotFoundError as exc:
+    if exc.name not in ("torch", "torchvision", "ultralytics"):
+        raise
+    _TORCH_IMPORT_ERROR = exc
+
+    class Dataset:  # type: ignore[no-redef]
+        """Stand-in base class so this module imports without torch."""
+
+
+def _require_torch() -> None:
+    """Raise a clear error when a torch-only part of this module is used without torch.
+
+    Raises
+    ------
+    ModuleNotFoundError
+        If torch (or the model code it backs) could not be imported.
+    """
+    if _TORCH_IMPORT_ERROR is not None:
+        raise ModuleNotFoundError(
+            f"{_TORCH_IMPORT_ERROR.name} is not installed; training/data-loading needs the "
+            "`model` dependency group (uv) or the glide_ros conda env. Intel Macs have no "
+            "current PyTorch wheels.") from _TORCH_IMPORT_ERROR
 
 MODEL_TESTS: Path = Path(__file__).resolve().parents[3] / "model-tests/qwen-autolabel"
 FRAMES_DIR: Path = MODEL_TESTS / "data/frames_1121_all"
@@ -396,6 +425,7 @@ def seat_heatmap(masks: list[np.ndarray], height: int, width: int) -> np.ndarray
 
 def pad_to_stride(x: torch.Tensor, value: float) -> torch.Tensor:
     """Pad the last two dims up to a multiple of ``STRIDE``, split evenly as in ``to_input``."""
+    _require_torch()
     pad_h: int = -x.shape[-2] % STRIDE
     pad_w: int = -x.shape[-1] % STRIDE
     top, left = pad_h // 2, pad_w // 2
@@ -429,6 +459,7 @@ class SeatHeatmapDataset(Dataset):
     """
 
     def __init__(self, labels: list[FrameLabel], flip: bool = False) -> None:
+        _require_torch()
         self.labels = labels
         self.flip = flip
         self.images: list[np.ndarray] = []     # each (H, W, 3) uint8 RGB

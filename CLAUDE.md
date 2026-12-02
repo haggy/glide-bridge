@@ -31,6 +31,11 @@ telemetry data to a laptop and, via ROS 2, into the perception pipeline.
 
 - `uv` venv (`.venv`, Python 3.12): non-ROS tools (`view_cameras.py`, `record.py`,
   `glide_bridge` client code). No ROS needed.
+- The uv `model` group (torch, torchvision, ultralytics) has a separate **Intel Mac**
+  branch: PyTorch's last x86_64 macOS release is torch 2.2.2 / torchvision 0.17.2, built
+  against numpy 1.x, so on Intel Macs the uv env also pins `numpy<2` and
+  `opencv-python<4.12`. Everywhere else it's torch 2.15 with numpy 2. Code under `src/`
+  must therefore run on both torch 2.2 and 2.15, and on numpy 1.26 and 2.x.
 - Conda env `glide_ros` (`env/ros_humble.yml`, ROS 2 Humble from RoboStack, Python
   3.11): everything under `glide_bridge/ros/` and the ROS scripts. Humble matches the
   robot. Activate with `source env/activate_ros.sh`.
