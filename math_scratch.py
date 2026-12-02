@@ -1,7 +1,6 @@
 import numpy as np
 import numpy.typing as npt
 from numpy import pi
-import scipy.ndimage as ndi
 import math
 import json
 from pathlib import Path
@@ -16,7 +15,7 @@ HEAT_PLACEHOLDER: int = -100
 
 
 def plot_all(s: DevSample, bev_heat: npt.NDArray[np.float32], costmap: npt.NDArray[np.int8], altered_costmap: npt.NDArray[np.int8]) -> None:
-    """Show the BEV heatmap and the costmap side by side in a matplotlib window.
+    """Show RGB | BEV heat on the top row, costmap | altered costmap below.
 
     Parameters
     ----------
@@ -56,8 +55,13 @@ def plot_all(s: DevSample, bev_heat: npt.NDArray[np.float32], costmap: npt.NDArr
     from matplotlib.patches import Circle, Patch
     from src.nav.synthetic_costmap import ROBOT_RADIUS
 
-    fig, axd = plt.subplot_mosaic([["bev", "cost"], [".", "alt"]], figsize=(12, 11))
-    ax_b, ax_c, ax_a = axd["bev"], axd["cost"], axd["alt"]
+    fig, axd = plt.subplot_mosaic([["rgb", "bev"], ["cost", "alt"]], figsize=(12, 11))
+    ax_rgb, ax_b, ax_c, ax_a = axd["rgb"], axd["bev"], axd["cost"], axd["alt"]
+
+    ax_rgb.imshow(s.rgb)                                    # (H, W, 3) uint8, row 0 at top
+    ax_rgb.set_title(f"RGB {s.rgb.shape[:2]} (up camera, {s.meta['frame']})")
+    ax_rgb.set_xlabel("u (px)")
+    ax_rgb.set_ylabel("v (px)")
 
     heat_cmap = plt.get_cmap("inferno").copy()
     heat_cmap.set_bad("0.5")
@@ -191,19 +195,71 @@ def odom_to_costmap(
 def bev2costmap(
         bev: npt.NDArray[np.float64], 
         costmap: npt.NDArray[np.int8],
-        s: DevSample
+        cell_resolution: float,
+        robot_pose: npt.NDArray[np.float64],
+        origin: npt.NDArray[np.float64],
     ) -> npt.NDArray[np.int8]:
-    """
-    Given a BEV and robot pose and offsets, computes a costmap "mask" 
+    """Mark the costmap cells under hot BEV cells with :data:`HEAT_PLACEHOLDER`.
 
-    Returns:
-        (CMAP, CMAP) Array with 1 signifying sittable cells
+    Every BEV cell centre is moved camera frame -> base_footprint -> odom -> costmap
+    cell; cells whose heat is >= :data:`HEAT_PLACEHOLDER` and that land inside the costmap are marked.
+
+    Parameters
+    ----------
+    bev : np.ndarray
+        (ny, nx) float BEV heat in [0, 1], NaN where empty, from
+        :func:`src.model.bev.bev`. Camera-aligned: row = forward (y), col = right (x),
+        covering ``XLIM`` x ``YLIM`` m with the camera at (x, y) = (0, 0).
+    costmap : np.ndarray
+        (H, W) int8 OccupancyGrid values, row = odom y, col = odom x. **Modified in
+        place** and returned; pass a copy to keep the original.
+    cell_resolution : float
+        Cell size, m. Must equal the BEV's ``CELL`` (both 0.05 m); the whole
+        transform runs in cell units.
+    robot_pose : np.ndarray
+        (3,) robot pose in odom: x (m), y (m), yaw (rad, CCW from +x, may be unwrapped).
+        Take it at the depth stamp, when the BEV points were measured.
+    origin : np.ndarray
+        (2,) odom position (m) of the corner of costmap cell [0, 0], from the same
+        costmap message.
+
+    Returns
+    -------
+    np.ndarray
+        ``costmap`` with hot cells set to :data:`HEAT_PLACEHOLDER`.
+
+    Notes
+    -----
+    All lengths are divided by ``res = cell_resolution`` so the chain is in cells
+    (angles don't scale). For BEV cell (row, col):
+
+    1. Cell centre, camera frame (x right, y forward)::
+
+           x_b = XLIM[0] / res + col + 0.5
+           y_b = YLIM[0] / res + row + 0.5
+
+    2. Swap to base_footprint (REP-103: x forward, y left) and add the camera
+       mount offset ``CAM_IN_BASE`` (already in base_footprint, so not swapped)::
+
+           bx = y_b + CAM_IN_BASE[0] / res
+           by = -x_b + CAM_IN_BASE[1] / res
+
+    3. Rotate by yaw and translate by the robot's costmap cell::
+
+           [cx]   [cos yaw  -sin yaw] [bx]   [(pose_x - origin_x) / res]
+           [cy] = [sin yaw   cos yaw] [by] + [(pose_y - origin_y) / res]
+
+    4. ``col = floor(cx)``, ``row = floor(cy)``; keep ``0 <= col < W``,
+       ``0 <= row < H``.
+
+    ``CAM_IN_BASE`` is the hand-set (-0.50, 0) m; the TF chain in the dev sample
+    gives (-0.454, -0.031) m. The heat threshold (0.6) is fixed for now.
     """
     # BEV cells -> camera-centred cells (x right, y forward)
     # NOTE: BEV cells are already cell resolution so anything in metres
     # needs to be converted
     bev_rows, bev_cols = np.indices(bev.shape, dtype=np.int32).reshape(2, -1)
-    res = s.resolution
+    res = cell_resolution
 
     #  a BEV cell isn't a point. 
     # Row r stands for everything from r·0.05 to (r+1)·0.05 m ahead of the camera. 
@@ -220,41 +276,27 @@ def bev2costmap(
     x_b = y_b + cam_x
     y_b = -x_b_orig + cam_y
 
-    # rotate by yaw (unitless, unchanged by scale) and translate by pose - origin (in cells)
-    trans_x, trans_y = (s.pose[:2] - s.origin) / res
-    yaw = s.pose[2]
+    pose = robot_pose
+    # For future me: Even though the world coordinates are basically limitless, the 
+    # origin continues to update with the pose, which bounds the costmap to a well
+    # defined size and can only shift the x/y points by a few cells (usually)
+    # The following transform handles that small transform correction and rotates
+    # all the points by the heading (yaw) of the robot.
+    # The result is a BEV heatmap where the points are aligned with the robot offset
+    # from the origin, and rotated to match the heading of the bot
+    trans_x, trans_y = (pose[:2] - origin) / res
+    yaw = pose[2]
     x_c, y_c = translate_2d(np.vstack([x_b, y_b]).T, trans_x, trans_y, yaw).T
 
     # Floor them so we can index directly 
     x_c, y_c = np.floor(np.vstack([x_c, y_c])).astype(int)
 
-    # Map the costmap into the world coordinates
-    w_x, w_y = costmap2world(costmap, s)
+    w_H, w_W = costmap.shape
+    bounds_ok = (y_c >= 0) & (y_c <= w_H) & (x_c >= 0) & (x_c <= w_W)
+    bev_flat = bev.flatten()
 
-    # Clip the values of the BEV to the costmap
-    w_x_min = w_x.min()
-    w_x_max = w_x.max()
-    w_y_min = w_y.min()
-    w_y_max = w_y.max()
-
-    col_ok = (x_c >= w_x_min) & (x_c <= w_x_max)
-    row_ok = (y_c >= w_y_min) & (y_c <= w_y_max)
-    valid_indices = np.intersect1d(np.where(col_ok), np.where(row_ok))
-
-    # TODO: Now we have the mapping between the BEV->world coords and
-    # the mapping of costmap->world cords and the BEV is clipped to within
-    # range of the costmap. For every remaining valid point in the BEV, we 
-    # need to update the costmap if it's a point of interest (i.e. a hot spot)
-
-    for idx in valid_indices:
-        # x_c[idx], y_c[idx] gives the world coord and 
-        # bev[bev_cols[idx], bev_rows[idx]] gives the heat value
-        heat_val = np.nan_to_num(bev[bev_rows[idx], bev_cols[idx]])
-        if heat_val < 0.60:
-            continue
-
-        costmap[y_c[idx], x_c[idx]] = HEAT_PLACEHOLDER
-
+    hot = np.isfinite(bev_flat) & (bev_flat >= 0.6) & bounds_ok
+    costmap[y_c[hot], x_c[hot]] = HEAT_PLACEHOLDER
 
     return costmap
 
@@ -297,6 +339,6 @@ if __name__ == "__main__":
     costmap = s.occupancy
 
     # copy: bev2costmap writes into the array it's given, which would alter `costmap` too
-    heat_costmap_mask = bev2costmap(bev_heat, s.occupancy.copy(), s)
+    heat_costmap_mask = bev2costmap(bev_heat, s.occupancy.copy(), s.resolution, s.pose, s.origin)
 
     plot_all(s, bev_heat, costmap, heat_costmap_mask)
