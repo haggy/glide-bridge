@@ -59,8 +59,8 @@ NOMINAL_FLOOR: tuple[float, float] = (-7.5, 0.67)   # (pitch down deg, camera he
 CAM_IN_BASE: tuple[float, float] = (-0.50, 0.0)
 # Marks costmap cells bev2costmap found hot (sittable). Must fit int8 (-128..127) and not
 # clash with OccupancyGrid values (-1, 0..100).
-HEAT_PLACEHOLDER: int = -100
-
+HEAT_PLACEHOLDER_VAL: int = -100
+HEAT_THRESH: float = 0.6
 
 @dataclass
 class UpFrame:
@@ -249,41 +249,100 @@ if __name__ == "__main__":
     print(f"saved {out}")
 
 
-def wrap_yaw(yaw):
-    # Returns yaw wrapped to (-pi, pi]
+def wrap_yaw(yaw: float) -> float:
+    """Wrap an angle to (-pi, pi].
+
+    Parameters
+    ----------
+    yaw : float
+        Angle, rad; may be unwrapped (any multiple of 2 pi off), as odom yaw is.
+
+    Returns
+    -------
+    float
+        The same heading in (-pi, pi], rad.
+
+    Notes
+    -----
+    ``atan2(sin(yaw), cos(yaw))``. Use it on differences too:
+    ``wrap_yaw(a - b)`` is the signed turn from ``b`` to ``a`` (CCW positive).
+    """
     return math.atan2(math.sin(yaw), math.cos(yaw))
 
 
-def rot_matrix(theta_rad):
+def rot_matrix(theta_rad: float) -> npt.NDArray[np.float64]:
+    """Transposed 2-D rotation matrix, for rotating row-vector points.
+
+    Parameters
+    ----------
+    theta_rad : float
+        Rotation angle, rad, CCW positive.
+
+    Returns
+    -------
+    np.ndarray
+        (2, 2) float64 ``[[cos, sin], [-sin, cos]]``.
+
+    Notes
+    -----
+    This is ``R(theta).T``, where ``R = [[cos, -sin], [sin, cos]]`` is the usual CCW
+    rotation of column vectors. For points stored as rows, ``points @ R(theta).T``
+    rotates each point CCW by ``theta``, the same as ``(R(theta) @ points.T).T``.
+    """
     c, s = np.cos(theta_rad), np.sin(theta_rad)
     return np.array([
-        [c, s], 
+        [c, s],
         [-s, c]
     ])
 
 
-def translate_2d(points: npt.NDArray[np.int32], pose_x: float, pose_y: float, pose_yaw: float) -> npt.NDArray[np.int32]:
+def translate_2d(points: npt.NDArray[np.float64], pose_x: float, pose_y: float,
+                 pose_yaw: float) -> npt.NDArray[np.float64]:
+    """Rotate 2-D points CCW by ``pose_yaw``, then translate them by ``(pose_x, pose_y)``.
+
+    Parameters
+    ----------
+    points : np.ndarray
+        (N, 2) points as rows ``[x, y]``, in any length unit (m or cells).
+    pose_x, pose_y : float
+        Translation, same unit as ``points``.
+    pose_yaw : float
+        Rotation, rad, CCW positive; may be unwrapped.
+
+    Returns
+    -------
+    np.ndarray
+        (N, 2) float64 transformed points, same unit as ``points``.
+
+    Notes
+    -----
+    ``p' = R(yaw) p + t`` per point, i.e. a frame -> parent transform: points in a
+    frame whose pose in the parent is ``(pose_x, pose_y, pose_yaw)`` come out in the
+    parent frame. Row-vector form: ``points @ rot_matrix(yaw) + t``.
+    """
     R = rot_matrix(wrap_yaw(pose_yaw))
     T = np.array([pose_x, pose_y])
     return (points @ R) + T
 
 
 def bev2costmap(
-        bev: npt.NDArray[np.float64], 
+        bev_heat: npt.NDArray[np.float64],
         costmap: npt.NDArray[np.int8],
         cell_resolution: float,
         robot_pose: npt.NDArray[np.float64],
         origin: npt.NDArray[np.float64],
-        heat_placeholder: int = HEAT_PLACEHOLDER,
+        heat_threshold: float = HEAT_THRESH,
+        heat_placeholder: int = HEAT_PLACEHOLDER_VAL,
     ) -> npt.NDArray[np.int8]:
-    """Mark the costmap cells under hot BEV cells with :data:`HEAT_PLACEHOLDER`.
+    """Mark the costmap cells under hot BEV cells with ``heat_placeholder``.
 
     Every BEV cell centre is moved camera frame -> base_footprint -> odom -> costmap
-    cell; cells whose heat is >= :data:`HEAT_PLACEHOLDER` and that land inside the costmap are marked.
+    cell; cells whose heat is >= ``heat_threshold`` and that land inside the costmap
+    are marked.
 
     Parameters
     ----------
-    bev : np.ndarray
+    bev_heat : np.ndarray
         (ny, nx) float BEV heat in [0, 1], NaN where empty, from
         :func:`src.model.bev.bev`. Camera-aligned: row = forward (y), col = right (x),
         covering ``XLIM`` x ``YLIM`` m with the camera at (x, y) = (0, 0).
@@ -299,11 +358,17 @@ def bev2costmap(
     origin : np.ndarray
         (2,) odom position (m) of the corner of costmap cell [0, 0], from the same
         costmap message.
+    heat_threshold : float, default :data:`HEAT_THRESH` (0.6)
+        Minimum BEV heat, in [0, 1], for a cell to count as hot. NaN (empty) cells
+        never count. The model's heat on seats is mostly 0.2-0.7.
+    heat_placeholder : int, default :data:`HEAT_PLACEHOLDER_VAL` (-100)
+        Value written into hot costmap cells. Must fit int8 (-128..127) and not clash
+        with OccupancyGrid values (-1, 0..100).
 
     Returns
     -------
     np.ndarray
-        ``costmap`` with hot cells set to :data:`HEAT_PLACEHOLDER`.
+        ``costmap`` with hot cells set to ``heat_placeholder``.
 
     Notes
     -----
@@ -330,12 +395,13 @@ def bev2costmap(
        ``0 <= row < H``.
 
     ``CAM_IN_BASE`` is the hand-set (-0.50, 0) m; the TF chain in the dev sample
-    gives (-0.454, -0.031) m. The heat threshold (0.6) is fixed for now.
+    gives (-0.454, -0.031) m. Several BEV cells can land in one costmap cell; any hot
+    one marks it.
     """
     # BEV cells -> camera-centred cells (x right, y forward)
     # NOTE: BEV cells are already cell resolution so anything in metres
     # needs to be converted
-    bev_rows, bev_cols = np.indices(bev.shape, dtype=np.int32).reshape(2, -1)
+    bev_rows, bev_cols = np.indices(bev_heat.shape, dtype=np.int32).reshape(2, -1)
     res = cell_resolution
 
     #  a BEV cell isn't a point. 
@@ -370,9 +436,9 @@ def bev2costmap(
 
     w_H, w_W = costmap.shape
     bounds_ok = (y_c >= 0) & (y_c < w_H) & (x_c >= 0) & (x_c < w_W)
-    bev_flat = bev.flatten()
+    bev_flat = bev_heat.flatten()
 
-    hot = np.isfinite(bev_flat) & (bev_flat >= 0.6) & bounds_ok
+    hot = np.isfinite(bev_flat) & (bev_flat >= heat_threshold) & bounds_ok
     costmap[y_c[hot], x_c[hot]] = heat_placeholder
 
     return costmap

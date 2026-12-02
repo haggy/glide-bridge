@@ -3,8 +3,7 @@ import numpy.typing as npt
 import math
 from pathlib import Path
 from src.nav.dev_sample import DevSample, load
-from src.model.bev import HEAT_PLACEHOLDER, bev, UpFrame, XLIM, YLIM, bev2costmap, wrap_yaw
-from src.nav.synthetic_costmap import CAM_IN_BASE
+from src.model.bev import CAM_IN_BASE, HEAT_PLACEHOLDER_VAL, bev, UpFrame, XLIM, YLIM, bev2costmap, wrap_yaw
 
 
 def plot_all(s: DevSample, bev_heat: npt.NDArray[np.float32], costmap: npt.NDArray[np.int8], altered_costmap: npt.NDArray[np.int8]) -> None:
@@ -94,15 +93,15 @@ def plot_all(s: DevSample, bev_heat: npt.NDArray[np.float32], costmap: npt.NDArr
     draw_costmap(ax_c, costmap, f"costmap {costmap.shape} (odom frame, axis-aligned)")
 
     # Second row: altered costmap, placeholder cells drawn on top in cyan
-    hot: np.ndarray = altered_costmap == HEAT_PLACEHOLDER                 # (140, 140) bool
+    hot: np.ndarray = altered_costmap == HEAT_PLACEHOLDER_VAL                 # (140, 140) bool
     draw_costmap(ax_a, altered_costmap,
-                 f"altered costmap: {int(hot.sum())} cells = {HEAT_PLACEHOLDER}")
+                 f"altered costmap: {int(hot.sum())} cells = {HEAT_PLACEHOLDER_VAL}")
     overlay = np.zeros((*hot.shape, 4))                                   # RGBA
     overlay[hot] = (0.0, 1.0, 1.0, 1.0)                                   # cyan
     ax_a.imshow(overlay, origin="lower", interpolation="nearest")
     rr, cc = np.nonzero(hot)
     ax_a.scatter(cc, rr, s=30, facecolors="none", edgecolors="cyan", lw=0.8)  # visible when sparse
-    ax_a.legend(handles=[Patch(color="cyan", label=f"hot (= {HEAT_PLACEHOLDER})"),
+    ax_a.legend(handles=[Patch(color="cyan", label=f"hot (= {HEAT_PLACEHOLDER_VAL})"),
                          Patch(color="0.5", label="unknown")], loc="upper right", fontsize=8)
 
     fig.tight_layout()
