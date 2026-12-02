@@ -369,7 +369,7 @@ def bev2costmap(
     x_c, y_c = np.floor(np.vstack([x_c, y_c])).astype(int)
 
     w_H, w_W = costmap.shape
-    bounds_ok = (y_c >= 0) & (y_c <= w_H) & (x_c >= 0) & (x_c <= w_W)
+    bounds_ok = (y_c >= 0) & (y_c < w_H) & (x_c >= 0) & (x_c < w_W)
     bev_flat = bev.flatten()
 
     hot = np.isfinite(bev_flat) & (bev_flat >= 0.6) & bounds_ok
