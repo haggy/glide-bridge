@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""Regenerate ``demos/rosbag_descriptions.md`` from the bags in ``data/bags/``.
+"""Regenerate the rosbag section of ``demos/README.md`` from the bags in ``data/bags/``.
 
 For every bag folder: per-topic message counts and payload sizes, the recorded span, and
-the forward-camera "video at 6 fps" length. The hand-written parts of the markdown (the
-scene, RGB-stream description and notes of each bag) are read back from the existing
-file and kept. A bag that isn't described yet gets ``TODO`` placeholders, and contact
+the forward-camera "video at 6 fps" length. Only the region between the
+``<!-- bag_descriptions.py: begin/end -->`` comments is rewritten; within it, the
+hand-written parts (the scene, RGB-stream description and notes of each bag) are read
+back and kept. A bag that isn't described yet gets ``TODO`` placeholders, and contact
 sheets of its color frames are saved so the description can be written from them.
 
 Examples
 --------
 ::
 
-    uv run python demos/bag_descriptions.py            # new bags only; rewrites the md
+    uv run python demos/bag_descriptions.py            # new bags only; rewrites the section
     uv run python demos/bag_descriptions.py --rescan   # recompute stats for every bag
     # then look at data/plots/bag_sheets/<bag>_up.jpg (and _down.jpg) and replace the
-    # TODOs in demos/rosbag_descriptions.md; re-running keeps the edits.
+    # TODOs in demos/README.md; re-running keeps the edits.
 
 Notes
 -----
@@ -40,9 +41,10 @@ import numpy as np
 from mcap.reader import make_reader
 from mcap_ros2.decoder import DecoderFactory
 from PIL import Image
+from readme_sections import README, read_section, write_section
 
 BAGS_DIR: Path = Path("data/bags")
-MD_PATH: Path = Path("demos/rosbag_descriptions.md")
+OWNER: str = "bag_descriptions.py"
 CACHE_PATH: Path = BAGS_DIR / "bag_stats.json"
 SHEETS_DIR: Path = Path("data/plots/bag_sheets")
 UP_COLOR: str = "/camera_up/color/image_raw_rfps"
@@ -50,7 +52,7 @@ DOWN_COLOR: str = "/camera_down/color/image_raw_rfps"
 VIDEO_FPS: float = 6.0
 TODO: str = "TODO"
 
-HEADER: str = """# Rosbag descriptions
+HEADER: str = """## Rosbag descriptions
 
 High-level summaries of the MCAP captures in `data/bags/` (updated {today}). All real bags are
 from the Glide robot `alpha_033`: 640x360 `rgb8` color and `16UC1` depth (mm), with the camera
@@ -151,15 +153,12 @@ def contact_sheet(bag: Path, topic: str, out: Path, n: int = 12) -> bool:
     return True
 
 
-def read_descriptions(md: Path) -> dict[str, dict[str, str]]:
-    """Hand-written fields per bag from an existing markdown: scene, rgb, notes."""
-    if not md.exists():
-        return {}
-    text = md.read_text()
+def read_descriptions(text: str) -> dict[str, dict[str, str]]:
+    """Hand-written fields per bag from the current section text: scene, rgb, notes."""
     out: dict[str, dict[str, str]] = defaultdict(dict)
     for name, scene in re.findall(r"^\| `([^`]+)` \| (.*?) \| [\d.]+ s \|", text, re.M):
         out[name]["scene"] = scene
-    for name, body in re.findall(r"^## `([^`]+)`\n(.*?)(?=^## |\Z)", text, re.M | re.S):
+    for name, body in re.findall(r"^#{2,4} `([^`]+)`\n(.*?)(?=^#{2,4} |\Z)", text, re.M | re.S):
         if m := re.search(r"^- \*\*RGB stream:\*\* (.*)$", body, re.M):
             out[name]["rgb"] = m.group(1)
         if m := re.search(r"^- \*\*Notes:\*\* (.*)$", body, re.M):
@@ -172,7 +171,7 @@ def render(stats: dict[str, dict[str, Any]], desc: dict[str, dict[str, str]]) ->
     def mb(b: int) -> str:
         return f"{b / 1e6:.2f}" if b < 1e7 else f"{b / 1e6:.0f}"
 
-    lines: list[str] = [HEADER.format(today=date.today().isoformat()), "## Overview", "",
+    lines: list[str] = [HEADER.format(today=date.today().isoformat()), "### Overview", "",
                         "| Bag | Scene | Recorded | Up / down color frames | Video at 6 fps | File size |",
                         "|---|---|---:|---:|---:|---:|"]
     for b, v in stats.items():
@@ -184,7 +183,7 @@ def render(stats: dict[str, dict[str, Any]], desc: dict[str, dict[str, str]]) ->
         t = v["topics"]
         up = t.get(UP_COLOR, {}).get("n", 0)
         d = desc.get(b, {})
-        lines += ["", f"## `{b}`", "",
+        lines += ["", f"### `{b}`", "",
                   f"- **RGB stream:** {d.get('rgb', TODO)}",
                   f"- **Recorded:** {v['duration_s']:.1f} s; **video at 6 fps:** "
                   f"{up / VIDEO_FPS:.1f} s ({up} up color frames)",
@@ -207,7 +206,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     cache: dict[str, dict[str, Any]] = json.loads(CACHE_PATH.read_text()) if CACHE_PATH.exists() else {}
-    desc = read_descriptions(MD_PATH)
+    desc = read_descriptions(read_section(OWNER))
     bags = sorted(d for d in BAGS_DIR.iterdir() if d.is_dir() and bag_files(d))
     stats: dict[str, dict[str, Any]] = {}
     for bag in bags:
@@ -223,10 +222,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if contact_sheet(bag, topic, out):
                     print(f"  sheet {out}")
     CACHE_PATH.write_text(json.dumps(stats, indent=1))
-    MD_PATH.write_text(render(stats, desc))
+    write_section(OWNER, render(stats, desc))
     gone = sorted(set(desc) - set(stats))
     todo = [b for b in stats if any(k not in desc.get(b, {}) for k in ("scene", "rgb", "notes"))]
-    print(f"wrote {MD_PATH}: {len(stats)} bags")
+    print(f"wrote {README} ({OWNER} section): {len(stats)} bags")
     if gone:
         print(f"dropped (no longer in {BAGS_DIR}): {', '.join(gone)}")
     if todo:

@@ -67,15 +67,15 @@ telemetry data to a laptop and, via ROS 2, into the perception pipeline.
 - Layout: `data/bags/<recording>/<recording>_N.mcap` (rosbag2 splits long recordings;
   a bag is the folder). Pass the folder to the replay to play all parts in order, or one
   file to play just that part. `fetch_bags.sh` files downloads this way.
-- Known bags: **`demos/rosbag_descriptions.md`** is the catalogue (scene description,
-  recorded length, video length at 6 fps, per-topic message counts and sizes). Keep it
-  current: whenever bags are added to or removed from `data/bags/` (after a
+- Known bags: the "Rosbag descriptions" section of **`demos/README.md`** is the catalogue
+  (scene description, recorded length, video length at 6 fps, per-topic message counts and
+  sizes). Keep it current: whenever bags are added to or removed from `data/bags/` (after a
   `fetch_bags.sh pull`/`get`, or a new capture), refresh it in the same session:
   1. `uv run python demos/bag_descriptions.py`. It rewrites all tables, keeps the
      hand-written Scene / RGB stream / Notes text, drops bags that are gone, caches stats
      in `data/bags/bag_stats.json`, and prints which bags still need descriptions.
   2. For each bag it lists, look at `data/plots/bag_sheets/<bag>_up.jpg` (and `_down.jpg`;
-     12 evenly spaced frames) and replace its three `TODO`s in the markdown: a short scene
+     12 evenly spaced frames) and replace its three `TODO`s in the README: a short scene
      label for the overview table, a one-sentence description of the RGB stream (the kind
      of space and the seating/furniture in view, e.g. "Lecture hall: tiered seating,
      lectern, rolling office chairs"), and notes (recording mode, stationary or not,
@@ -94,6 +94,25 @@ telemetry data to a laptop and, via ROS 2, into the perception pipeline.
   from ~May 2026, before the July collection-config changes.
 - Bags can come off the robot unfinalized. A file whose last 8 bytes aren't the MCAP
   magic (`89 4d 43 41 50 30 0d 0a`) is incomplete; check before debugging the replay.
+
+## Affordance models
+
+- Training runs live in `data/runs/<run>/` (`best.pt`, `log.csv`, previews). The current
+  best is named in the "Best affordance model" section of **`demos/README.md`**, which
+  `demos/best_model.py` maintains (pointer, metrics, ranking of all runs, Drive link).
+- `demos/README.md` sections between `<!-- <script>: begin/end -->` comments belong to that
+  script: change them by re-running it, not by hand (except the hand-kept Notes/description
+  lines the scripts preserve). Text outside the fences is hand-written.
+- After a training run finishes, run `uv run python demos/best_model.py` so the ranking
+  includes it. If the new run ranks first, tell the user and ask before `--set`, and fill in
+  its Notes line (what changed in that run).
+- Uploading the best model to the project Drive folder "models" is the
+  `upload-best-model` skill (`.claude/skills/upload-best-model/`): `best_model.py --upload`
+  through the write-scope rclone remote `glide_gdrive_rw` (the user creates it once with
+  `! uv run python demos/best_model.py setup`). Never upload checkpoints through the Drive
+  connector.
+- The viewer and `stream_demo.sh` load the newest `best.pt` unless `AFFORDANCE_CKPT` /
+  `--affordance PATH` is given, which isn't necessarily the README's best.
 
 ## ROS conventions
 
