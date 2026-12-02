@@ -276,7 +276,6 @@ def bev2costmap(
     x_b = y_b + cam_x
     y_b = -x_b_orig + cam_y
 
-    pose = robot_pose
     # For future me: Even though the world coordinates are basically limitless, the 
     # origin continues to update with the pose, which bounds the costmap to a well
     # defined size and can only shift the x/y points by a few cells (usually)
@@ -284,6 +283,7 @@ def bev2costmap(
     # all the points by the heading (yaw) of the robot.
     # The result is a BEV heatmap where the points are aligned with the robot offset
     # from the origin, and rotated to match the heading of the bot
+    pose = robot_pose
     trans_x, trans_y = (pose[:2] - origin) / res
     yaw = pose[2]
     x_c, y_c = translate_2d(np.vstack([x_b, y_b]).T, trans_x, trans_y, yaw).T
