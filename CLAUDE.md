@@ -106,11 +106,13 @@ telemetry data to a laptop and, via ROS 2, into the perception pipeline.
 - After a training run finishes, run `uv run python demos/best_model.py` so the ranking
   includes it. If the new run ranks first, tell the user and ask before `--set`, and fill in
   its Notes line (what changed in that run).
-- Uploading the best model to the project Drive folder "models" is the
-  `upload-best-model` skill (`.claude/skills/upload-best-model/`): `best_model.py --upload`
-  through the write-scope rclone remote `glide_gdrive_rw` (the user creates it once with
-  `! uv run python demos/best_model.py setup`). Never upload checkpoints through the Drive
-  connector.
+- Moving models to and from the project Drive folder "models" is the `best-model` skill
+  (`.claude/skills/best-model/`). Download the latest best on any machine with
+  `uv run python demos/best_model.py --download` (follows `models/BEST.json`; read-only
+  remote `glide_gdrive` from `fetch_bags.sh setup` is enough). Upload with `--upload`, which
+  needs the write-scope remote `glide_gdrive_rw` (the user creates it once with
+  `! uv run python demos/best_model.py setup`) and moves `BEST.json`. Never move checkpoints
+  through the Drive connector.
 - The viewer and `stream_demo.sh` load the newest `best.pt` unless `AFFORDANCE_CKPT` /
   `--affordance PATH` is given, which isn't necessarily the README's best.
 

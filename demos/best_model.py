@@ -15,6 +15,8 @@ Examples
     uv run python demos/best_model.py --upload         # upload the pointed run to Drive
     uv run python demos/best_model.py --upload --dry-run
     uv run python demos/best_model.py setup            # once: rclone remote with write access
+    uv run python demos/best_model.py --download       # fetch Drive's current best into data/runs/
+    uv run python demos/best_model.py --download 2026-11-28_with_1125   # a specific run
 
 Notes
 -----
@@ -32,6 +34,14 @@ modification time, so re-running is cheap. It needs a remote with write scope
 (``GLIDE_RCLONE_RW_REMOTE``, default ``glide_gdrive_rw``, scope ``drive``); the bag remote
 ``glide_gdrive`` is read-only. Drive folder: ``GLIDE_MODELS_FOLDER`` (default "models" in the
 project Data folder).
+
+Upload also writes ``BEST.json`` at the root of the Drive folder (the model card of the
+uploaded run), so "the latest best" is defined on Drive itself, independent of whether a
+machine's README is up to date. Download reads that pointer with the read-only bag remote
+(``GLIDE_RCLONE_REMOTE``, default ``glide_gdrive``, created by ``./fetch_bags.sh setup``;
+falls back to the write remote), copies ``<run>/`` into ``data/runs/<run>/`` (unchanged
+files are skipped), and checks ``best.pt`` against the card's sha256. It doesn't edit the
+README; run the script without options afterwards to re-rank including the new run.
 """
 
 from __future__ import annotations
@@ -56,6 +66,8 @@ OWNER: str = "best_model.py"
 RUNS_DIR: Path = Path("data/runs")
 MODELS_FOLDER: str = os.environ.get("GLIDE_MODELS_FOLDER", "1_8BxFjjM9oYaHT2CeIkn3-Oi02rFBK4L")
 RW_REMOTE: str = os.environ.get("GLIDE_RCLONE_RW_REMOTE", "glide_gdrive_rw")
+RO_REMOTE: str = os.environ.get("GLIDE_RCLONE_REMOTE", "glide_gdrive")
+POINTER: str = "BEST.json"
 UPLOAD_GLOBS: tuple[str, ...] = ("best.pt", "log.csv", "curves.png", "preview_best*.png",
                                  "model_card.json")
 TODO: str = "TODO"
@@ -183,10 +195,10 @@ def rclone() -> str:
     return exe
 
 
-def have_remote(exe: str) -> bool:
-    """Whether the write-scope remote is configured."""
+def have_remote(exe: str, remote: str = RW_REMOTE) -> bool:
+    """Whether ``remote`` (default: the write-scope one) is configured."""
     out = subprocess.run([exe, "listremotes"], capture_output=True, text=True, check=True)
-    return f"{RW_REMOTE}:" in out.stdout.split()
+    return f"{remote}:" in out.stdout.split()
 
 
 def setup() -> int:
@@ -247,11 +259,59 @@ def upload(s: RunScore, dry_run: bool) -> tuple[str, str]:
     subprocess.run(cmd, check=True)
     if dry_run:
         return "not uploaded", "—"
+    subprocess.run([exe, "copyto", str(run_dir / "model_card.json"), f"{RW_REMOTE}:{POINTER}",
+                    *root], check=True)
+    print(f"Drive models/{POINTER} -> {s.name}")
     dirs = json.loads(subprocess.run([exe, "lsjson", f"{RW_REMOTE}:", *root, "--dirs-only"],
                                      capture_output=True, text=True, check=True).stdout)
     folder_id = next((d["ID"] for d in dirs if d["Name"] == s.name), MODELS_FOLDER)
     link = f"[models/{s.name}](https://drive.google.com/drive/folders/{folder_id})"
     return link, f"{date.today().isoformat()}, sha256 `{digest[:12]}`"
+
+
+def download(run: str | None) -> int:
+    """Fetch a run (default: Drive's ``BEST.json`` pointer) into ``data/runs/<run>/``.
+
+    Parameters
+    ----------
+    run : str, optional
+        Run folder name on Drive; None follows ``BEST.json``.
+
+    Returns
+    -------
+    int
+        0 on success, 1 if the checkpoint's sha256 doesn't match the model card.
+    """
+    exe = rclone()
+    remote = next((r for r in (RO_REMOTE, RW_REMOTE) if have_remote(exe, r)), None)
+    if remote is None:
+        sys.exit(f"no rclone remote '{RO_REMOTE}' or '{RW_REMOTE}'; run once: ./fetch_bags.sh setup")
+    root = ["--drive-root-folder-id", MODELS_FOLDER]
+    card: dict[str, object] = {}
+    if run is None:
+        out = subprocess.run([exe, "cat", f"{remote}:{POINTER}", *root], capture_output=True,
+                             text=True)
+        if out.returncode != 0 or not out.stdout.strip():
+            sys.exit(f"no {POINTER} in the Drive models folder; upload a model first, or "
+                     "pass a run name")
+        card = json.loads(out.stdout)
+        run = str(card["run"])
+        print(f"Drive best: {run} (uploaded {card.get('uploaded')}, loss vs zero "
+              f"{card.get('loss_vs_zero')}, peak hit {card.get('peak_hit')})")
+    dest = RUNS_DIR / run
+    subprocess.run([exe, "copy", f"{remote}:{run}", str(dest), *root, "--progress"], check=True)
+    if not (dest / "best.pt").exists():
+        sys.exit(f"Drive models/{run}/ has no best.pt")
+    if not card and (dest / "model_card.json").exists():
+        card = json.loads((dest / "model_card.json").read_text())
+    want = str(card.get("sha256", ""))
+    got = sha256(dest / "best.pt")
+    if want and got != want:
+        print(f"sha256 mismatch for {dest / 'best.pt'}: {got[:12]} != card {want[:12]}")
+        return 1
+    print(f"ok: {dest / 'best.pt'}" + (f" (sha256 {got[:12]} matches the card)" if want else ""))
+    print(f"use: AFFORDANCE_CKPT={dest / 'best.pt'} ./demos/stream_demo.sh BAG")
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -261,9 +321,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--set", metavar="RUN", help="run folder name to mark as best, or 'auto'")
     p.add_argument("--upload", action="store_true", help="upload the best run to Drive")
     p.add_argument("--dry-run", action="store_true", help="with --upload: show, don't copy")
+    p.add_argument("--download", nargs="?", const="", metavar="RUN",
+                   help="fetch Drive's current best (or RUN) into data/runs/; no README edits")
     args = p.parse_args(argv)
     if args.command == "setup":
         return setup()
+    if args.download is not None:
+        return download(args.download or None)
 
     scores = score_runs()
     if not scores:
