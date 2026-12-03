@@ -10,7 +10,8 @@ Wire format (both directions): every frame is
     header_len bytes of UTF-8 JSON
     payload_len bytes of payload
 Client -> relay headers:
-    {"op": "subscribe", "topics": [{"topic": "/x", "max_rate": 6, "lossless": false}]}
+    {"op": "subscribe", "topics": [{"topic": "/x", "max_rate": 6, "lossless": false,
+                                    "grid_png": false}]}
     {"op": "unsubscribe", "topics": ["/x"]}
     {"op": "list"}                         -> relay answers {"op": "topics", ...}
 Relay -> client headers:
@@ -21,6 +22,10 @@ Relay -> client headers:
       enc "png16"    payload is a 16-bit PNG; header "unit" says "mm" for depth
       enc "json"     payload is the message as JSON
       enc "passthru" payload is a CompressedImage's bytes; header "format"
+      enc "grid"     payload is a PNG of an OccupancyGrid's int8 cells (as uint8 bytes,
+                     row 0 = first row of ``data``); header "info" holds resolution,
+                     width, height and origin. Only for subscriptions with "grid_png";
+                     others get the grid as JSON (~0.5-1 MB per 420x420 costmap).
     {"op": "status", "topic", "state": "waiting"|"subscribed", ...}
 Only the newest message per topic is kept for each client, so a slow Wi-Fi
 link drops old frames instead of building a backlog. "seq" counts messages the
@@ -188,10 +193,48 @@ def encode_image(msg: Any, lossless: bool, quality: int) -> tuple[dict, bytes]:
     return meta, buf.tobytes()
 
 
+def encode_grid(msg: Any) -> tuple[dict, bytes]:
+    """Encode a ``nav_msgs/OccupancyGrid`` as a lossless PNG.
+
+    Parameters
+    ----------
+    msg : nav_msgs.msg.OccupancyGrid
+        Grid with ``data`` row-major, ``info.height`` rows of ``info.width`` cells.
+
+    Returns
+    -------
+    meta : dict
+        ``enc = "grid"``, ``frame_id`` and ``info``: resolution (m/cell), width,
+        height, origin ``{"position": {x, y, z}, "orientation": {x, y, z, w}}``.
+    payload : bytes
+        8-bit grayscale PNG, (height, width), each pixel the cell's int8 value
+        reinterpreted as uint8 (-1 unknown -> 255), so every value survives.
+
+    Notes
+    -----
+    Costmaps are mostly runs of identical values, so the PNG is typically tens of KB
+    where JSON is ~0.5-1 MB for 420 x 420 cells.
+    """
+    h, w = msg.info.height, msg.info.width
+    cells: np.ndarray = np.asarray(msg.data, dtype=np.int8).reshape(h, w)   # (H, W) int8
+    ok, buf = cv2.imencode(".png", cells.view(np.uint8), [cv2.IMWRITE_PNG_COMPRESSION, 3])
+    if not ok:
+        raise ValueError("grid encoding failed")
+    o = msg.info.origin
+    info = {"resolution": msg.info.resolution, "width": w, "height": h,
+            "origin": {"position": {"x": o.position.x, "y": o.position.y, "z": o.position.z},
+                       "orientation": {"x": o.orientation.x, "y": o.orientation.y,
+                                       "z": o.orientation.z, "w": o.orientation.w}}}
+    return {"enc": "grid", "frame_id": msg.header.frame_id, "info": info}, buf.tobytes()
+
+
 def encode_message(msg: Any, type_name: str, lossless: bool,
-                   quality: int) -> tuple[dict, bytes]:
+                   quality: int, grid_png: bool = False) -> tuple[dict, bytes]:
     """Encode any ROS message: images via :func:`encode_image`, CompressedImage
-    passed through, everything else as JSON. Returns (header fields, payload)."""
+    passed through, OccupancyGrid via :func:`encode_grid` if ``grid_png``, everything
+    else as JSON. Returns (header fields, payload)."""
+    if grid_png and type_name == "nav_msgs/msg/OccupancyGrid":
+        return encode_grid(msg)
     if type_name == "sensor_msgs/msg/Image":
         return encode_image(msg, lossless, quality)
     if type_name == "sensor_msgs/msg/CompressedImage":
@@ -238,7 +281,7 @@ class Client:
 
     def __init__(self, sock: socket.socket, addr: tuple[str, int], relay: "Relay") -> None:
         self.sock, self.addr, self.relay = sock, addr, relay
-        self.subs: dict[str, dict] = {}        # topic -> {max_rate, lossless, last_sent}
+        self.subs: dict[str, dict] = {}   # topic -> {max_rate, lossless, grid_png, last_sent}
         self.pending: "OrderedDict[str, list[bytes]]" = OrderedDict()
         self.control: list[bytes] = []
         self.cv = threading.Condition()
@@ -404,7 +447,8 @@ class Relay(Node):
                           durability=DurabilityPolicy.TRANSIENT_LOCAL if latched else DurabilityPolicy.VOLATILE)
 
     def _on_msg(self, topic: str, msg: Any) -> None:
-        """ROS callback: encode once per lossless setting and offer to each client."""
+        """ROS callback: encode once per (lossless, grid_png) setting and offer to each
+        client."""
         now = time.time()
         with self.lock:
             self.seq[topic] += 1
@@ -414,12 +458,13 @@ class Relay(Node):
         if not targets:
             return
         type_name = self.types[topic]
-        encoded: dict[bool, bytes] = {}
+        encoded: dict[tuple[bool, bool], tuple[bytes, bool]] = {}   # key -> (frame, keep_all)
         for client, sub in targets:
-            lossless = bool(sub.get("lossless"))
-            if lossless not in encoded:
+            key = (bool(sub.get("lossless")), bool(sub.get("grid_png")))
+            if key not in encoded:
                 try:
-                    meta, payload = encode_message(msg, type_name, lossless, self.args.jpeg_quality)
+                    meta, payload = encode_message(msg, type_name, key[0],
+                                                   self.args.jpeg_quality, key[1])
                 except Exception as exc:
                     if self.errors.get(topic) != str(exc):
                         self.errors[topic] = str(exc)
@@ -428,8 +473,9 @@ class Relay(Node):
                 header = {"op": "msg", "topic": topic, "type": type_name, "seq": seq,
                           "stamp": _stamp(msg), "recv": now}
                 header.update(meta)
-                encoded[lossless] = pack(header, payload)
-            client.offer(topic, encoded[lossless], now, keep_all=meta["enc"] == "json")
+                encoded[key] = (pack(header, payload), meta["enc"] == "json")
+            frame, keep_all = encoded[key]
+            client.offer(topic, frame, now, keep_all=keep_all)
 
     # --- client side
     def add_client(self, sock: socket.socket, addr: tuple[str, int]) -> None:
@@ -466,7 +512,8 @@ class Relay(Node):
                 topic = spec["topic"]
                 with self.lock:
                     c.subs[topic] = {"max_rate": float(spec.get("max_rate") or 0),
-                                     "lossless": bool(spec.get("lossless")), "last_sent": 0.0}
+                                     "lossless": bool(spec.get("lossless")),
+                                     "grid_png": bool(spec.get("grid_png")), "last_sent": 0.0}
                     self.wanted.add(topic)
                     known = topic in self.ros_subs
                 if known:

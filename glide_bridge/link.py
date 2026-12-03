@@ -61,7 +61,8 @@ def decode_payload(header: dict, payload: bytes) -> tuple[np.ndarray | dict, str
     Parameters
     ----------
     header : dict
-        Message header; ``enc`` selects the decoder (json, passthru, jpeg, png, png16).
+        Message header; ``enc`` selects the decoder (json, passthru, jpeg, png, png16,
+        grid).
     payload : bytes
         Encoded message.
 
@@ -70,7 +71,8 @@ def decode_payload(header: dict, payload: bytes) -> tuple[np.ndarray | dict, str
     data : np.ndarray or dict
         (H, W, 3) uint8 RGB, (H, W) uint8 mono/labels, (H, W) float32 metres for
         png16 with ``unit == "mm"`` (``m = mm / 1000``), (H, W) uint16 for other
-        png16, or a dict for JSON.
+        png16, (H, W) int8 OccupancyGrid cells for grid (row 0 = first row of ``data``,
+        -1 unknown; resolution/origin are in ``header["info"]``), or a dict for JSON.
     encoding : str
         Source encoding when known, else the wire encoding.
     """
@@ -80,6 +82,9 @@ def decode_payload(header: dict, payload: bytes) -> tuple[np.ndarray | dict, str
     if enc == "passthru":
         return decode_compressed({"format": header.get("format", ""), "data": payload})
     img = PILImage.open(io.BytesIO(payload))
+    if enc == "grid":
+        cells: np.ndarray = np.array(img, dtype=np.uint8).view(np.int8)   # (H, W)
+        return cells, "grid"
     if enc == "png16":
         arr: np.ndarray = np.array(img, dtype=np.uint16)   # (H, W)
         if header.get("unit") == "mm":
@@ -228,7 +233,7 @@ class GlideLink:
             self.sock.sendall(pack(header))
 
     def subscribe(self, topic: str, max_rate: float = 0.0, lossless: bool = False,
-                  decode: bool = True) -> TopicFeed:
+                  decode: bool = True, grid_png: bool = False) -> TopicFeed:
         """Subscribe to a topic (re-subscribing updates its options).
 
         Parameters
@@ -242,6 +247,9 @@ class GlideLink:
         decode : bool
             Decode payloads into ``Frame.image``; False leaves it None (raw bytes
             go to listeners only).
+        grid_png : bool
+            Ask for OccupancyGrid topics as a PNG (``enc == "grid"``) instead of JSON.
+            Relays from before this option ignore it and send JSON.
 
         Returns
         -------
@@ -253,7 +261,8 @@ class GlideLink:
             feed = self.feeds[topic] = TopicFeed(self, topic, decode)
         feed.max_rate = max_rate
         self._send({"op": "subscribe",
-                    "topics": [{"topic": topic, "max_rate": max_rate, "lossless": lossless}]})
+                    "topics": [{"topic": topic, "max_rate": max_rate, "lossless": lossless,
+                                "grid_png": grid_png}]})
         return feed
 
     def unsubscribe(self, topic: str) -> None:
