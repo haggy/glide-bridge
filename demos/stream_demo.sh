@@ -1,12 +1,24 @@
 #!/usr/bin/env bash
-# Replay a bag onto the Glide camera topics and watch them in a matplotlib window:
-# forward (up) camera left, down camera right; color on top, depth below. Each panel
-# updates at its own camera's rate.
+# Replay a bag onto the Glide topics and watch them in a matplotlib window:
+#   row 1: forward (up) color | down color
+#   row 2: up color + predicted sittability heatmap | its bird's-eye view (from up depth)
+#   row 3: /local_costmap/costmap | the same costmap with the BEV's hot cells (cyan),
+#          both with the robot at the /odom pose (src.model.bev.bev2costmap)
+# Each panel updates at its own topic's rate. Depth is replayed (the BEV needs it) but
+# not shown.
 #
-#   ./demos/stream_demo.sh data/bags/rosbag2_alpha_033_2026-11-12_20-39-49_0.mcap
+#   ./demos/stream_demo.sh data/bags/rosbag2_alpha_033_2026-11-25_23-29-23
+#   ./demos/stream_demo.sh BAG --synthetic-costmap   # data/synthetic/<bag> costmap instead
 #   ./demos/stream_demo.sh                      # synthetic bag (up 6 fps, down 2 fps), made on first run
 #   ./demos/stream_demo.sh BAG --rate 6                         # 6x speed
 #   ./demos/stream_demo.sh BAG --streams up_color down_color    # color only (both nodes)
+#
+# The costmap row needs /odom and /local_costmap/costmap: the 11-25 nav bags have both,
+# but their recorded costmaps are ~95% unknown (RB-9), so --synthetic-costmap (bags with
+# a data/synthetic/<bag> folder) shows more. Bags without them leave the row waiting.
+#
+# Model checkpoint: newest data/runs/*/best.pt; pick one with AFFORDANCE_CKPT=path/best.pt,
+# or AFFORDANCE=0 for the YOLO detection row instead (no heatmap or costmap rows).
 #
 # Close the window to stop. A timing report is saved to data/plots/stream_timing.png.
 set -euo pipefail
@@ -30,8 +42,13 @@ for ((i = 0; i < ${#args[@]}; i++)); do
         done
     fi
 done
-VIEWER_ARGS=()
+# The viewer shows color only unless --streams says otherwise; the replay still sends
+# its default streams (color + depth) for the BEV.
+VIEWER_ARGS=(--streams up_color down_color)
 ((${#STREAMS[@]})) && VIEWER_ARGS=(--streams "${STREAMS[@]}")
+if [[ "${AFFORDANCE:-1}" != 0 ]]; then
+    VIEWER_ARGS+=(--affordance ${AFFORDANCE_CKPT:+"$AFFORDANCE_CKPT"} --costmap)
+fi
 
 python -m glide_bridge.ros.replay "$BAG" --loop "$@" &
 REPLAY=$!

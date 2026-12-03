@@ -20,13 +20,39 @@ the robot already has (rclpy, OpenCV, numpy), runs alongside Glidance's
 
 ## Setup (laptop)
 
-Requires [uv](https://docs.astral.sh/uv/). Python is pinned to 3.12; see
-`pyproject.toml` for why some dependencies are capped on Intel Macs.
+You don't need Python installed: [uv](https://docs.astral.sh/uv/) downloads the right
+Python (3.12, pinned in `.python-version`) and every package into a private `.venv/`
+folder inside the repo. Nothing is installed system-wide besides uv itself.
 
-```bash
-uv sync
-uv run pytest -q
-```
+1. **Install uv** (once per computer), then open a new terminal so `uv` is on the PATH:
+   - macOS / Linux: `curl -LsSf https://astral.sh/uv/install.sh | sh`
+   - Windows (PowerShell): `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
+   - Check: `uv --version`
+2. **Get the code**: `git clone git@github.com:haggy/glide-bridge.git` then
+   `cd glide-bridge`. (Without git or GitHub SSH keys: download the repo as a ZIP from
+   GitHub, unzip it, and `cd` into the folder.) Every command below runs from this folder.
+3. **Install Python and the packages**: `uv sync`. The first run downloads a few GB
+   (PyTorch is the bulk; on Linux it's the CUDA build) and takes several minutes; later
+   runs are instant. Re-run it after pulling changes that touch `pyproject.toml`.
+4. **Check it worked**: `uv run pytest -q` should end with `passed`.
+
+Run scripts with `uv run python <script>`; there's no environment to activate.
+
+Notes:
+- Intel Macs and Python 3.10 get no PyTorch (there are no current wheels), so the model
+  code (`src/`, `demos/inference.py`) won't run there; everything else does. See
+  `pyproject.toml`.
+- The ROS 2 tools (`glide_bridge/ros/`) need the separate `glide_ros` conda env; see
+  [ROS 2 camera streams](#ros-2-camera-streams). Running the model doesn't.
+
+### Getting a trained model
+
+Checkpoints aren't in git. Either:
+- `uv run python demos/best_model.py --download`: fetches the current best into
+  `data/runs/<run>/`. Needs rclone and access to the project Drive (`./fetch_bags.sh setup`
+  once, which opens a browser sign-in).
+- Or by hand: open the project Drive folder `Data/models/`, read `BEST.json` for the run
+  name, download that run's `best.pt`, and save it as `data/runs/<run>/best.pt`.
 
 ## Capturing data from the robot
 
@@ -103,6 +129,194 @@ The robot's data-collection mode also records MCAP bags to `/data` at about 2 fp
 ./glide_robot.sh bags                  # list with sizes
 ./glide_robot.sh pull-bags 3           # 3 newest finished bags -> data/bags/
 ```
+
+### Data collection + local costmap (`nav` mode)
+
+Glidance's data-collection config leaves Nav2 and the obstacle filters off, so there is
+no costmap. The normal config has the costmap but only 424x240 color, and its depth
+isn't registered to color. `nav` mode combines the two. It gives:
+
+- data-collection cameras (640x360, depth registered to color, 6 fps, `_rfps` topics);
+- `/bag_record` and the record button;
+- plus Glidance's local costmap (`/local_costmap/costmap`: 7x7 m, 0.05 m cells, 7 Hz).
+
+The bags also record the costmap, `/cmd_vel` and TF. `goals_orchestrator` stays off,
+so Nav2 gets no goals: its controller stays idle and only the costmap runs.
+
+Nothing in `/shared`, `bringup.sh` or the systemd units is changed. `nav config` reads
+Glidance's two configs on the robot and writes a combined
+`/data/glide_link/glide_alpha2_dc_nav.yaml` (`robot/make_nav_config.py`). `nav start`
+runs that config **by hand, outside systemd**, in place of `glide_launch.service`.
+Because of that, a reboot returns the robot to its normal boot config, and a crash
+isn't restarted.
+
+1. **Put Glide on its kickstand.** `robot_controller` is active, as in normal
+   data-collection mode, so anything published on `/cmd_vel` reaches the steering and
+   brakes.
+2. **Stop the cloud uploader and deploy** (first time, and after any change to `robot/`):
+   ```bash
+   ./glide_robot.sh uploader stop
+   ./glide_robot.sh deploy          # copies the relay and make_nav_config.py to /data/glide_link
+   ./glide_robot.sh nav config      # builds glide_alpha2_dc_nav.yaml on the robot
+   ```
+3. **Switch to `nav` mode:**
+   ```bash
+   ./glide_robot.sh nav start       # stops glide_launch.service, launches the combined config
+   ./glide_robot.sh nav status      # costmap nodes, costmap rate, map -> base_footprint TF
+   ./glide_robot.sh nav log         # launch output (/data/glide_link/nav.log)
+   ```
+   Nav2 starts 5 s after the launch, then its nodes still have to come up. Give it
+   about 20 s before running `nav status`.
+4. **Record** as in [On-robot bags](#on-robot-bags): long-press the left button, or
+   `./glide_robot.sh bag start | bag stop`. Then `pull-bags`. The relay
+   (`./glide_robot.sh start`) also works in this mode.
+5. **Switch back:** `./glide_robot.sh nav stop` ends the launch and cleans up its nodes.
+   It does **not** restart `glide_launch.service`; start that by hand when wanted
+   (`systemctl start glide_launch.service` on the robot). Then `./glide_robot.sh uploader start` if the lab wants the
+   uploader back on. After a reboot, run `nav start` again; `nav config` only needs
+   rerunning after `deploy`.
+
+First-run checks (all of this is untested on the robot):
+
+- `nav status` shows a `map -> base_footprint` transform; the costmap's
+  `global_frame` is `map`.
+- A long-press still plays the recording sound.
+- `top` shows the CPU keeping up: point clouds, filters and Nav2 now run alongside
+  recording.
+
+### Keyboard steering test (`teleop`)
+
+`robot/teleop_twist.py` publishes `geometry_msgs/Twist` on `/cmd_vel` from the arrow
+keys, to test how Glide's controller reacts before the affordance model drives it. It
+runs on the robot (DDS there is localhost-only), from the laptop over `ssh -t`:
+
+```bash
+./glide_robot.sh deploy            # once, and after changing robot/
+./glide_robot.sh teleop            # Glide on its kickstand first
+./glide_robot.sh teleop --w-step 0.2 --csv /data/glide_link/teleop.csv
+python3 robot/teleop_twist.py --dry-run   # anywhere: try the keys, nothing published
+```
+
+| Key | Effect |
+|---|---|
+| Left / Right | steering: `angular.z` +/- `w_step` (default 0.1 rad, limit +/-0.785 = 45 deg; + = left) |
+| space | steering straight |
+| Up | `linear.x = 0` |
+| Down / b | `linear.x` more negative / to `-brake_max` (default 0.2). **Off unless `--allow-negative`**: on Glide it drives the wheel motors backwards |
+| q, Ctrl-C | quit, after sending `linear.x = 0` + straight (`--on-quit hold` keeps the current value) |
+
+It starts at `linear.x = 0`, straight, and republishes at 10 Hz. The screen shows the
+command, the nodes listening on `/cmd_vel`, other publishers (with a warning only if
+one actually sends; Nav2's `controller_server` is listed but idle without a goal), and
+the robot's response: `/wheels_headings` (the actuator command), `/wheels_feedback`
+(measured steering, wheel speeds), `/odom` and `/brake_ratio`. `--csv` logs each change
+with wall time, to line up with a bag recorded at the same time.
+
+What the controller does with a Twist, measured on the robot (2026-12-02, kickstand, nav
+mode). Glidance's `alpha_controller` reads `/cmd_vel` and publishes `/wheels_headings`
+(`glide_msgs/DriveCommand`: `steering` rad, `brake_ratio_left/right` 0-100) at 30 Hz
+to the motor board:
+
+- **`angular.z` is the steering angle in rad**, passed straight through
+  (`steering == angular.z`), not a turn rate. Positive = left. The measured steering
+  follows within ~0.04 rad. It steers at any `linear.x`, including 0. Controller limit:
+  `max_heading_angle` 0.785 rad.
+- **Negative `linear.x` drives the wheel motors backwards** (on the kickstand). The
+  controller publishes `/brake_ratio` (`DriveCommand`, both sides) =
+  `round(-linear.x * 100)` (-0.2 -> 20, -0.5 -> 50, -1.0 -> 100), only when the value
+  changes, so it stays in effect after the commands stop. Both wheels drove backwards,
+  faster with each step, strong enough to move Glide on its kickstand, and stopped at 0.
+  On the ground it would drive Glide backwards towards the user: don't use it there
+  without someone holding the handle.
+- **`linear.x >= 0` does nothing**: no braking even while the wheels roll (pushed with
+  `linear.x = 0` held), so there is no speed-limit behaviour.
+- **The steering joint moves but the body doesn't turn** (2026-12-02, kickstand, held
+  at walking tilt, and walking): the joint encoder reached -0.66 rad for -0.7, but there
+  was no force on the handle and no heading change, in both `/glide_mode` IDLE and
+  OPERATING. The lab's tests in `/data/glide-transport` saw 2-3.5 deg of heading change
+  for a 5 deg joint command. Until the steering gearset is fixed, use differential
+  steering (next section).
+
+### Differential steering (`diff`)
+
+`robot/diff_drive.py` steers by driving the two wheel motors at different strengths,
+forward only, while the person walks. It replaces the standard path
+(`alpha_controller` -> steering joint) and **takes the same `Twist` on `/cmd_vel`**, so
+teleop and, later, the affordance planner work unchanged in either mode. It owns the
+motor-board serial port, so Glidance's motor-board driver must be off; it publishes
+`/wheels_feedback` in its place, so `/odom` and the costmap keep working.
+
+| | Standard | Differential |
+|---|---|---|
+| Start | `nav start` | `nav start --diff`, then `diff start [--armed]` |
+| Actuator | steering joint, via Glidance's driver | wheel motors, `S14 L -R` over serial |
+| `linear.x` | ignored if >= 0; negative drives **backwards** | assist speed 0-0.14 m/s; negative -> 0 |
+| `angular.z` | steering angle, rad | yaw rate, rad/s (`--angular curvature`: `angular.z/linear.x` = curvature) |
+| Teleop | `teleop` | `teleop --mode differential` |
+
+```bash
+./glide_robot.sh deploy && ./glide_robot.sh nav config   # builds both configs
+./glide_robot.sh nav stop                                # if standard nav is running
+./glide_robot.sh nav start --diff                        # stack without the motor driver
+./glide_robot.sh diff start                              # SHADOW: reads encoders, sends nothing
+./glide_robot.sh teleop --mode differential              # Up/Down assist, Left/Right yaw rate
+./glide_robot.sh diff log                                # what it would send, per wheel
+./glide_robot.sh diff start --armed --max-level 2        # drives the motors
+./glide_robot.sh diff stop                               # sends neutral; nav stop also does this
+# back to standard: nav stop, then nav start
+uv run python robot/diff_drive.py --sim --demo --plot data/plots/diff_drive_sim.png   # no robot
+```
+
+**Safety.** Shadow mode is the default; `--armed` drives the motors. Arm on the
+kickstand first, with someone at the power switch: on 2026-11-18 a stationary test on
+alpha033 drove both wheels backwards unexpectedly
+(`/data/glide-transport/one_meter_left_test/INCIDENT_2026-11-18.txt`; it also added a
+start condition to `glide_launch.service`, which our `nav`/`diff` commands don't use).
+The node goes neutral
+(`S14 -0 0`) on: no Twist for 0.5 s, no encoder reply for 0.35 s, the person backing
+up (both wheels rolling backwards; it resumes by itself 0.2 s after that stops, so
+forward assist never pushes against them), a stalled wheel (level >= 4, no progress for 1.5 s: 1 s pause, then it retries),
+a stalled main loop (watchdog), and on exit. It waits for still wheels before the first
+drive, caps levels at `--max-level` (default 4 of 7), and never sends a reverse level.
+The standard mode's `nav start` and `diff start` refuse to run while the other owns the
+motor board.
+
+**Which field drives which wheel:** `./glide_robot.sh diff wheel-test` drives
+`S14 4 -0`, then `S14 0 -4`, 1.5 s each, and reports which encoder moved and which way
+(lift the base so the wheels spin freely if you can; otherwise the body rolls and turns
+both). On alpha033 (2026-12-02): field 1 = left wheel, field 2 = right wheel, both
+forward, no cross-talk (+1154 / +1101 ticks, ~0.09 m/s at level 4 unloaded), so the
+default mapping is right and `--swap-wheels` is not needed. Rerun it after any motor-board
+or wiring change; with a wrong mapping the yaw loop pushes the wrong way and winds up.
+
+**The kickstand can't show turning.** With the wheels on the floor, driving one wheel
+rolls the whole body forward and drags the other wheel at the same speed (2026-12-02:
+`L0 R4` gave +0.13/+0.14 m/s, `L4 R0` +0.22/+0.22), so the measured yaw stays ~0 and the
+yaw loop runs to `--max-level`. Test turning on the ground with someone holding the
+handle, or with the base lifted (per-wheel response only).
+
+**Levels 1-2 are mostly deadband.** The lab saw no clear wheel response at level 1, and
+on the ground needed level 4 for 6-8 rpm (~0.07 m/s). So any nonzero output starts at
+`--min-level` (default 3). Strength: `--max-level` caps every wheel (default 4 of 7;
+`--max-level 7` = full power); with no assist (`linear.x = 0`) a turn is one wheel
+pushing, the other rolling freely.
+
+**Shadow-mode checks** (Glide on its kickstand, `diff log` open): push the Glide
+forward by hand; both `wheels` speeds must go positive (else fix `--wheel-sign`). Turn
+it left by hand; `w` must go positive. Done on alpha033 2026-12-02: forward/back,
+left and right turns all as expected with the default signs. `teleop`'s `/odom` line
+must show `v > 0` pushed forward and `w > 0` turned left (else fix `--feedback-sign`):
+confirmed 2026-12-02 with the default.
+
+Motor-board protocol (ASCII, 115200 baud), from the lab's code and Glidance's driver:
+`S14 <L> -<R>` drive levels 0-7 forward (right mirrored), `S14 -0 0` neutral, `G6 2` ->
+`P6 <l> <r>` encoder counters (int16, wrapping, 5140 ticks/rev), `G16` -> `P16 <deg>`
+steering joint. Glidance's driver sends its "brake ratio" as `S14 -<b> <b>`, the mirror
+image of forward drive: that is why negative `linear.x` drives backwards in the standard
+mode. The controller (`Params` in the code; defaults from the lab's
+`model_differential_settings.json`): feedforward 55.9 levels per m/s plus PI on speed
+for the common level, feedforward `k_v * b/2` per rad/s plus PI on the encoder yaw rate
+for the left/right difference (capped at 4), rate-limited ramps.
 
 ## Using it from code
 
@@ -211,7 +425,10 @@ The Gazebo sim can also be read through rosbridge (`--backend rosbridge`,
 | --- | --- |
 | `robot/glide_link_relay.py` | relay: ROS 2 topics -> TCP, encodes images, serves many clients |
 | `robot/run_relay.sh` | starts the relay with the robot service's DDS environment |
-| `glide_robot.sh` | laptop helper: deploy/start/stop relay, uploader, bags, info |
+| `robot/make_nav_config.py` | runs on the robot: builds the data-collection + costmap config for `nav` mode |
+| `robot/teleop_twist.py` | runs on the robot: arrow keys -> `Twist` on `/cmd_vel`, with live feedback (`glide_robot.sh teleop`, `--mode differential`) |
+| `robot/diff_drive.py` | runs on the robot: `Twist` -> per-wheel drive levels over the motor-board serial port (differential steering; `glide_robot.sh diff`), shadow mode unless `--armed` |
+| `glide_robot.sh` | laptop helper: deploy/start/stop relay, uploader, bags, `nav` mode (`--diff`), `diff` steering, teleop, info |
 | `fetch_bags.sh` | download bags from the project Google Drive (rclone) |
 | `glide_bridge/ros/` | ROS 2 nodes: MCAP replay onto the robot's camera topics, matplotlib stream viewer |
 | `demos/` | runnable visual checks (`stream_demo.sh`, synthetic bag generator) |
@@ -233,5 +450,13 @@ The Gazebo sim can also be read through rosbridge (`--backend rosbridge`,
 - **Relay sees no topics at all**: it must use the same DDS settings as the stack.
   `run_relay.sh` assumes the normal service (Cyclone, localhost). For CARLA overlays,
   see the comment at the top of `run_relay.sh`.
+- **`nav status`: no costmap messages.**
+  - If there is no `map -> base_footprint` transform, the costmap can't activate.
+    Check `nav log`. The fix is `global_frame: odom` for the local costmap.
+  - If the controller_server node is missing, Nav2 hasn't started yet, or it failed:
+    see `nav log`.
+- **`nav stop`: `glide_launch.service` stays inactive.** The service only starts if
+  `/run/glide-transport/ALLOW_NAVIGATION` exists (see the Glide Troubleshooting Log).
+  Create the flag, or reboot.
 - **Low frame rate or many drops**: lower `--rate`, record fewer streams, or move
   closer to the access point. The robot's cameras run at 6 fps in both configs.

@@ -31,6 +31,11 @@ telemetry data to a laptop and, via ROS 2, into the perception pipeline.
 
 - `uv` venv (`.venv`, Python 3.12): non-ROS tools (`view_cameras.py`, `record.py`,
   `glide_bridge` client code). No ROS needed.
+- The uv `model` group (torch, torchvision, ultralytics) has a separate **Intel Mac**
+  branch: PyTorch's last x86_64 macOS release is torch 2.2.2 / torchvision 0.17.2, built
+  against numpy 1.x, so on Intel Macs the uv env also pins `numpy<2` and
+  `opencv-python<4.12`. Everywhere else it's torch 2.15 with numpy 2. Code under `src/`
+  must therefore run on both torch 2.2 and 2.15, and on numpy 1.26 and 2.x.
 - Conda env `glide_ros` (`env/ros_humble.yml`, ROS 2 Humble from RoboStack, Python
   3.11): everything under `glide_bridge/ros/` and the ROS scripts. Humble matches the
   robot. Activate with `source env/activate_ros.sh`.
@@ -67,13 +72,24 @@ telemetry data to a laptop and, via ROS 2, into the perception pipeline.
 - Layout: `data/bags/<recording>/<recording>_N.mcap` (rosbag2 splits long recordings;
   a bag is the folder). Pass the folder to the replay to play all parts in order, or one
   file to play just that part. `fetch_bags.sh` files downloads this way.
-- Known bags (both 640x360, all cameras ~1 fps as `*_rfps` topics):
-  - `rosbag2_alpha_033_2026-11-12_20-39-49` (1 file, 180 s indoor hallway): the up
-    (forward) color camera dropped out (13 frames); the down camera has 172.
-  - `rosbag2_alpha_033_2026-11-12_21-10-16`: only `_1` kept (13.7 s, 13 frames/camera,
-    all cameras intact). `_0` was damaged (never finalized, mostly zero bytes) and was
-    deleted locally. As of 2026-11-14 neither part is on Drive any more; the local `_1`
-    is the only copy.
+- Known bags: the "Rosbag descriptions" section of **`demos/README.md`** is the catalogue
+  (scene description, recorded length, video length at 6 fps, per-topic message counts and
+  sizes). Keep it current: whenever bags are added to or removed from `data/bags/` (after a
+  `fetch_bags.sh pull`/`get`, or a new capture), refresh it in the same session:
+  1. `uv run python demos/bag_descriptions.py`. It rewrites all tables, keeps the
+     hand-written Scene / RGB stream / Notes text, drops bags that are gone, caches stats
+     in `data/bags/bag_stats.json`, and prints which bags still need descriptions.
+  2. For each bag it lists, look at `data/plots/bag_sheets/<bag>_up.jpg` (and `_down.jpg`;
+     12 evenly spaced frames) and replace its three `TODO`s in the README: a short scene
+     label for the overview table, a one-sentence description of the RGB stream (the kind
+     of space and the seating/furniture in view, e.g. "Lecture hall: tiered seating,
+     lectern, rolling office chairs"), and notes (recording mode, stationary or not,
+     camera dropouts such as one color stream far shorter than the other).
+  3. Re-run the script; it should report no TODOs. Use `--rescan` if the format of the
+     stats changes, `--sheets` to redo every contact sheet.
+- Older bags no longer in `data/bags/`: `rosbag2_alpha_033_2026-11-12_20-39-49` (180 s
+  hallway, up color dropped to 13 frames) and `..._2026-11-12_21-10-16` (`_1` only, 13.7 s;
+  `_0` was never finalized). Neither is on Drive any more.
 - Forward-camera frames missing from bags (2026-11-17 finding, still being investigated):
   both cameras run at 6 fps (`camera_info` ~5.7-6 Hz each). The on-robot reducer keeps a
   color/depth pair only when their stamps are within ~10 ms. The up camera's depth stamp
@@ -83,6 +99,27 @@ telemetry data to a laptop and, via ROS 2, into the perception pipeline.
   from ~May 2026, before the July collection-config changes.
 - Bags can come off the robot unfinalized. A file whose last 8 bytes aren't the MCAP
   magic (`89 4d 43 41 50 30 0d 0a`) is incomplete; check before debugging the replay.
+
+## Affordance models
+
+- Training runs live in `data/runs/<run>/` (`best.pt`, `log.csv`, previews). The current
+  best is named in the "Best affordance model" section of **`demos/README.md`**, which
+  `demos/best_model.py` maintains (pointer, metrics, ranking of all runs, Drive link).
+- `demos/README.md` sections between `<!-- <script>: begin/end -->` comments belong to that
+  script: change them by re-running it, not by hand (except the hand-kept Notes/description
+  lines the scripts preserve). Text outside the fences is hand-written.
+- After a training run finishes, run `uv run python demos/best_model.py` so the ranking
+  includes it. If the new run ranks first, tell the user and ask before `--set`, and fill in
+  its Notes line (what changed in that run).
+- Moving models to and from the project Drive folder "models" is the `best-model` skill
+  (`.claude/skills/best-model/`). Download the latest best on any machine with
+  `uv run python demos/best_model.py --download` (follows `models/BEST.json`; read-only
+  remote `glide_gdrive` from `fetch_bags.sh setup` is enough). Upload with `--upload`, which
+  needs the write-scope remote `glide_gdrive_rw` (the user creates it once with
+  `! uv run python demos/best_model.py setup`) and moves `BEST.json`. Never move checkpoints
+  through the Drive connector.
+- The viewer and `stream_demo.sh` load the newest `best.pt` unless `AFFORDANCE_CKPT` /
+  `--affordance PATH` is given, which isn't necessarily the README's best.
 
 ## ROS conventions
 

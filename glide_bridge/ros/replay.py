@@ -26,26 +26,88 @@ Published (per stream, names from ``glide_bridge.topics.PRESETS["glide"]``)
 ``<stream info_topic>`` : sensor_msgs/msg/CameraInfo
     e.g. ``/camera_up/color/camera_info``: the latest recorded intrinsics, re-sent with
     every frame of that stream and the same stamp, if the bag has them.
+``/odom`` : nav_msgs/msg/Odometry
+    As recorded, if the bag has it (``--no-nav`` to skip).
+``/local_costmap/costmap`` : nav_msgs/msg/OccupancyGrid
+    As recorded, if the bag has it (nav-mode bags; ``--no-nav`` to skip). With
+    ``--synthetic-costmap`` the recorded one is replaced by the stand-in from
+    :mod:`src.nav.synthetic_costmap` (``data/synthetic/<bag>/costmaps.npz``), published
+    when its depth frame was captured.
+
+Stamps
+------
+With restamping (the default), every message is stamped
+
+.. math:: s' = \text{now} - (t_{log} - s) / \text{rate}
+
+where :math:`s` is its recorded ``header.stamp`` and :math:`t_{log}` its log time: the
+publish time, minus the recorded capture-to-log delay. A live driver stamps capture
+time too, and keeping each topic's recorded offset is what lets a consumer pair a
+depth frame with the ``/odom`` pose at the same moment. (The up camera's delay is
+~250 ms, so viewer latencies include it, divided by ``rate``.)
 """
 
 from __future__ import annotations
 
 import argparse
+import heapq
+import json
 import sys
 import time
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
+import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.publisher import Publisher
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, qos_profile_sensor_data
+from builtin_interfaces.msg import Time
+from nav_msgs.msg import OccupancyGrid, Odometry
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image
+from std_msgs.msg import Header
 
 from ..mcap_utils import list_topics
 from . import DEFAULT_STREAMS, GLIDE_STREAMS
 from .image_msgs import compressed_to_image
-from .mcap_source import RecordedStream, find_recorded, iter_bag
+from .mcap_source import BagMessage, RecordedStream, find_recorded, iter_bag
+
+ODOM_TOPIC: str = "/odom"
+COSTMAP_TOPIC: str = "/local_costmap/costmap"
+SYNTHETIC_DIR: Path = Path("data/synthetic")
+
+
+def synthetic_costmaps(folder: Path) -> Iterator[BagMessage]:
+    """Synthetic costmaps as OccupancyGrid messages, in time order.
+
+    Parameters
+    ----------
+    folder : Path
+        ``data/synthetic/<bag>``, written by :mod:`src.nav.synthetic_costmap`.
+
+    Yields
+    ------
+    BagMessage
+        On :data:`COSTMAP_TOPIC`, frame ``odom``; ``log_time_ns`` and ``header.stamp``
+        are the depth frame's stamp (robot clock), so it is published when that frame
+        was captured.
+    """
+    from src.nav.synthetic_costmap import to_occupancy    # lazy: pulls cv2 + mcap
+    d = np.load(folder / "costmaps.npz")
+    res = float(json.loads((folder / "meta.json").read_text())["params"]["resolution"])
+    order: np.ndarray = np.argsort(d["stamp_ns"], kind="stable")
+    for i in order:
+        occ: np.ndarray = to_occupancy(d["cost"][i])               # (H, W) int8
+        g = OccupancyGrid()
+        ns = int(d["stamp_ns"][i])
+        g.header.stamp = Time(sec=ns // 1_000_000_000, nanosec=ns % 1_000_000_000)
+        g.header.frame_id = "odom"
+        g.info.resolution = res
+        g.info.height, g.info.width = occ.shape
+        g.info.origin.position.x, g.info.origin.position.y = (float(v) for v in d["origin"][i])
+        g.info.origin.orientation.w = 1.0
+        g.data = occ.ravel().tolist()
+        yield BagMessage(COSTMAP_TOPIC, "nav_msgs/msg/OccupancyGrid", ns, g)
 
 
 class McapCameraReplay(Node):
@@ -60,8 +122,14 @@ class McapCameraReplay(Node):
     rate : float
         Playback speed multiplier; 1.0 is real time.
     restamp : bool
-        Overwrite ``header.stamp`` with the publish time, as a live driver would.
+        Move ``header.stamp`` onto the replay clock (see the module's Stamps section).
         Needed for consumers to measure latency; turn off to keep sensor stamps.
+    nav_topics : list of str
+        Non-camera topics to republish as recorded (:data:`ODOM_TOPIC`,
+        :data:`COSTMAP_TOPIC`), on the same timeline as the cameras.
+    synthetic : Path, optional
+        Synthetic costmap folder; its messages go out on :data:`COSTMAP_TOPIC`
+        (don't also pass :data:`COSTMAP_TOPIC` in ``nav_topics``).
 
     Notes
     -----
@@ -70,16 +138,27 @@ class McapCameraReplay(Node):
 
     .. math:: w_k = w_0 + (t_k - t_0) / \\text{rate}
 
-    where :math:`t_0` is the first logged image. Messages are read in log order, so
+    where :math:`t_0` is the first logged message. Messages are read in log order, so
     the cameras interleave exactly as recorded. If decoding falls behind, messages go
     out immediately and the lag :math:`\\max(0, w_{now} - w_k)` is logged; nothing is
     skipped.
     """
 
     def __init__(self, bag: Path, streams: list[RecordedStream], rate: float = 1.0,
-                 restamp: bool = True) -> None:
+                 restamp: bool = True, nav_topics: Sequence[str] = (),
+                 synthetic: Path | None = None) -> None:
         super().__init__("mcap_camera_replay")
         self.bag, self.streams, self.rate, self.restamp = bag, streams, rate, restamp
+        self.synthetic = synthetic
+        # Non-camera topic -> publisher. Nav2 publishes the costmap reliable; odom
+        # subscribers on the robot are reliable too.
+        self.nav_pubs: dict[str, Publisher] = {}
+        nav_types = {ODOM_TOPIC: Odometry, COSTMAP_TOPIC: OccupancyGrid}
+        for topic in [*nav_topics, *([COSTMAP_TOPIC] if synthetic else [])]:
+            self.nav_pubs[topic] = self.create_publisher(nav_types[topic], topic,
+                                                         QoSProfile(depth=5))
+            self.get_logger().info(f"{topic}: " + (f"synthetic ({synthetic})"
+                                   if topic == COSTMAP_TOPIC and synthetic else "as recorded"))
         # recorded topic -> (stream, image publisher, info publisher or None)
         self.routes: dict[str, tuple[RecordedStream, Publisher, Publisher | None]] = {}
         self.info_of: dict[str, RecordedStream] = {}      # recorded info topic -> stream
@@ -97,6 +176,7 @@ class McapCameraReplay(Node):
                 f"{rs.stream.base_topic}"
                 + (f" + {rs.stream.info_topic}" if info_pub else " (no CameraInfo)"))
         self.published: dict[str, int] = {rs.stream.name: 0 for rs in streams}
+        self.published.update({t: 0 for t in self.nav_pubs})
         self.max_lag_s = 0.0
         self.get_logger().info(f"{bag.name} at {rate}x real time")
 
@@ -108,19 +188,23 @@ class McapCameraReplay(Node):
         int
             Image messages published in this pass (stops early on ROS shutdown).
         """
-        topics = list(self.routes) + list(self.info_of)
+        recorded_nav = [t for t in self.nav_pubs if not (t == COSTMAP_TOPIC and self.synthetic)]
+        topics = list(self.routes) + list(self.info_of) + recorded_nav
+        messages: Iterator[BagMessage] = iter_bag(self.bag, topics)
+        if self.synthetic is not None:
+            messages = heapq.merge(messages, synthetic_costmaps(self.synthetic),
+                                   key=lambda m: m.log_time_ns)
         latest_info: dict[str, CameraInfo] = {}           # stream name -> intrinsics
         t0_ns: int | None = None
         w0 = time.monotonic()
         last_log = w0
         n = 0
-        for bm in iter_bag(self.bag, topics):
+        for bm in messages:
             if not rclpy.ok():
                 break
             if bm.topic in self.info_of:
                 latest_info[self.info_of[bm.topic].stream.name] = bm.msg
                 continue
-            rs, image_pub, info_pub = self.routes[bm.topic]
             if t0_ns is None:
                 t0_ns = bm.log_time_ns
             delay = w0 + (bm.log_time_ns - t0_ns) * 1e-9 / self.rate - time.monotonic()
@@ -129,10 +213,17 @@ class McapCameraReplay(Node):
             else:
                 self.max_lag_s = max(self.max_lag_s, -delay)
 
+            if bm.topic in self.nav_pubs:
+                if self.restamp:
+                    self._restamp(bm.msg.header, bm.log_time_ns)
+                self.nav_pubs[bm.topic].publish(bm.msg)
+                self.published[bm.topic] += 1
+                continue
+            rs, image_pub, info_pub = self.routes[bm.topic]
             img: Image = (compressed_to_image(bm.msg) if isinstance(bm.msg, CompressedImage)
                           else bm.msg)
             if self.restamp:
-                img.header.stamp = self.get_clock().now().to_msg()
+                self._restamp(img.header, bm.log_time_ns)
             info = latest_info.get(rs.stream.name)
             if info_pub is not None and info is not None:
                 info.header.stamp = img.header.stamp
@@ -149,6 +240,21 @@ class McapCameraReplay(Node):
                 last_log = now
         return n
 
+    def _restamp(self, header: Header, log_time_ns: int) -> None:
+        """Set ``header.stamp`` to now minus the recorded capture-to-log delay / rate.
+
+        Parameters
+        ----------
+        header : Header
+            Modified in place; its stamp is the recorded capture time on entry.
+        log_time_ns : int
+            The message's log time, ns, same (robot) clock as the recorded stamp.
+        """
+        recorded_ns = header.stamp.sec * 1_000_000_000 + header.stamp.nanosec
+        delay_ns = max(log_time_ns - recorded_ns, 0) / self.rate
+        now_ns = self.get_clock().now().nanoseconds - int(delay_ns)
+        header.stamp = Time(sec=now_ns // 1_000_000_000, nanosec=now_ns % 1_000_000_000)
+
 
 def parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str]]:
     """Parse our options; everything else (``--ros-args ...``) is passed to rclpy."""
@@ -164,6 +270,11 @@ def parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str
     p.add_argument("--keep-stamps", action="store_true",
                    help="publish recorded sensor stamps instead of the publish time")
     p.add_argument("--list", action="store_true", help="list the bag's topics and exit")
+    p.add_argument("--no-nav", action="store_true",
+                   help=f"don't republish {ODOM_TOPIC} and {COSTMAP_TOPIC}")
+    p.add_argument("--synthetic-costmap", nargs="?", const="auto", default=None,
+                   metavar="DIR", help=f"publish the synthetic costmap on {COSTMAP_TOPIC} "
+                   f"instead of the recorded one; DIR defaults to {SYNTHETIC_DIR}/<bag>")
     return p.parse_known_args(argv)
 
 
@@ -186,8 +297,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("nothing to replay; run with --list to see the bag's topics", file=sys.stderr)
         return 1
 
+    synthetic: Path | None = None
+    if args.synthetic_costmap is not None:
+        name = args.bag.name if args.bag.is_dir() else args.bag.parent.name
+        synthetic = (SYNTHETIC_DIR / name if args.synthetic_costmap == "auto"
+                     else Path(args.synthetic_costmap))
+        if not (synthetic / "costmaps.npz").exists():
+            print(f"no synthetic costmap at {synthetic}; make one with "
+                  f"src/nav/synthetic_costmap.py", file=sys.stderr)
+            return 1
+    nav_topics: list[str] = []
+    if not args.no_nav:
+        recorded = list_topics(args.bag)
+        nav_topics = [t for t in (ODOM_TOPIC, COSTMAP_TOPIC)
+                      if t in recorded and not (t == COSTMAP_TOPIC and synthetic)]
+
     rclpy.init(args=["replay", *ros_args])
-    node = McapCameraReplay(args.bag, streams, args.rate, restamp=not args.keep_stamps)
+    node = McapCameraReplay(args.bag, streams, args.rate, restamp=not args.keep_stamps,
+                            nav_topics=nav_topics, synthetic=synthetic)
     # Give subscribers a moment to discover the publishers so frame 0 isn't lost.
     time.sleep(0.5)
     try:
