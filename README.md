@@ -20,13 +20,39 @@ the robot already has (rclpy, OpenCV, numpy), runs alongside Glidance's
 
 ## Setup (laptop)
 
-Requires [uv](https://docs.astral.sh/uv/). Python is pinned to 3.12; see
-`pyproject.toml` for why some dependencies are capped on Intel Macs.
+You don't need Python installed: [uv](https://docs.astral.sh/uv/) downloads the right
+Python (3.12, pinned in `.python-version`) and every package into a private `.venv/`
+folder inside the repo. Nothing is installed system-wide besides uv itself.
 
-```bash
-uv sync
-uv run pytest -q
-```
+1. **Install uv** (once per computer), then open a new terminal so `uv` is on the PATH:
+   - macOS / Linux: `curl -LsSf https://astral.sh/uv/install.sh | sh`
+   - Windows (PowerShell): `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
+   - Check: `uv --version`
+2. **Get the code**: `git clone git@github.com:haggy/glide-bridge.git` then
+   `cd glide-bridge`. (Without git or GitHub SSH keys: download the repo as a ZIP from
+   GitHub, unzip it, and `cd` into the folder.) Every command below runs from this folder.
+3. **Install Python and the packages**: `uv sync`. The first run downloads a few GB
+   (PyTorch is the bulk; on Linux it's the CUDA build) and takes several minutes; later
+   runs are instant. Re-run it after pulling changes that touch `pyproject.toml`.
+4. **Check it worked**: `uv run pytest -q` should end with `passed`.
+
+Run scripts with `uv run python <script>`; there's no environment to activate.
+
+Notes:
+- Intel Macs and Python 3.10 get no PyTorch (there are no current wheels), so the model
+  code (`src/`, `demos/inference.py`) won't run there; everything else does. See
+  `pyproject.toml`.
+- The ROS 2 tools (`glide_bridge/ros/`) need the separate `glide_ros` conda env; see
+  [ROS 2 camera streams](#ros-2-camera-streams). Running the model doesn't.
+
+### Getting a trained model
+
+Checkpoints aren't in git. Either:
+- `uv run python demos/best_model.py --download`: fetches the current best into
+  `data/runs/<run>/`. Needs rclone and access to the project Drive (`./fetch_bags.sh setup`
+  once, which opens a browser sign-in).
+- Or by hand: open the project Drive folder `Data/models/`, read `BEST.json` for the run
+  name, download that run's `best.pt`, and save it as `data/runs/<run>/best.pt`.
 
 ## Capturing data from the robot
 

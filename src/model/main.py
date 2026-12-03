@@ -69,7 +69,7 @@ def to_input(rgb: np.ndarray) -> torch.Tensor:
     Padding is split evenly between opposite sides, so 640x360 frames get 12 px above
     and below (640x384). No resizing. Depth must later be padded the same way.
     """
-    x: torch.Tensor = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).float() / 255
+    x: torch.Tensor = torch.from_numpy(rgb.copy()).permute(2, 0, 1).unsqueeze(0).float() / 255
     pad_h: int = -x.shape[-2] % STRIDE
     pad_w: int = -x.shape[-1] % STRIDE
     top, left = pad_h // 2, pad_w // 2
