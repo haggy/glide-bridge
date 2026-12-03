@@ -121,6 +121,43 @@ telemetry data to a laptop and, via ROS 2, into the perception pipeline.
 - The viewer and `stream_demo.sh` load the newest `best.pt` unless `AFFORDANCE_CKPT` /
   `--affordance PATH` is given, which isn't necessarily the README's best.
 
+## Steering and the planner (commands that move the robot)
+
+Details: README "Keyboard steering test" / "Differential steering", and the docstrings of
+`robot/diff_drive.py` and `robot/teleop_twist.py` (lab findings 2026-11-18 and 2026-12-02).
+
+- **Never run anything that can drive the wheels without the user's explicit go-ahead
+  in that same request**: `diff start --armed`, `diff wheel-test`, `teleop` with
+  `--allow-negative`, a planner publishing on `/cmd_vel` while `diff_drive` is armed or
+  while standard `nav start` is running. Shadow mode (`diff start` without `--armed`),
+  `--sim`, `--dry-run` and `status`/`log` commands are fine. Approval for one test doesn't
+  carry over to the next.
+- Safety setup the lab uses: kickstand first, someone at the power switch when armed;
+  ground tests only with someone holding the handle. On 2026-11-18 a stationary test
+  drove both wheels backwards unexpectedly.
+- **Steer with differential mode** (`nav start --diff`, then `diff start`): the steering
+  joint moves but doesn't turn the body (alpha033, 2026-12-02). In this mode the
+  planner's `Twist` on `/cmd_vel` means `linear.x` = assist speed, m/s, `[0, 0.14]`
+  (negative -> 0) and `angular.z` = yaw rate, rad/s, +-0.6, + = left
+  (`--angular curvature`: `angular.z / linear.x` = path curvature).
+- **Standard mode means something else** for the same Twist: `angular.z` = steering
+  angle (rad), and **negative `linear.x` drives the wheels backwards** towards the user,
+  latched until another value is sent. A planner must never send negative `linear.x`.
+- Publish continuously (~10 Hz): `diff_drive` goes neutral after 0.5 s without a Twist.
+  It also goes neutral when the person backs up, on a stalled wheel, or on lost encoder
+  replies; levels 1-2 are deadband (output starts at level 3, cap `--max-level` 4 of 7),
+  so actuation is coarse.
+- Turning can't be judged on the kickstand: one driven wheel drags the other, so yaw reads
+  ~0 and the yaw loop winds up to the cap. Rerun `diff wheel-test` (with go-ahead) after
+  any motor-board or wiring change.
+- Where code runs: the robot's DDS is localhost-only and the relay (port 8770) is
+  read-only, so the laptop can't publish `/cmd_vel`. Robot-side nodes (like
+  `teleop_twist.py`, `diff_drive.py`) use Python 3.11 with rclpy, numpy and the stdlib
+  only, deployed with `./glide_robot.sh deploy`. A laptop -> robot path (goal or Twist)
+  would need adding to the relay.
+- Frames: the README says the costmap's `global_frame` is `map`; the bags' costmap
+  messages say `odom`. Check before a planner combines costmap cells with `/odom` poses.
+
 ## ROS conventions
 
 - Camera topics are the **robot's own names** from `PRESETS["glide"]` in
