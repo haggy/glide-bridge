@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Check the robot -> relay -> laptop link: robot topics come through the glide_link relay,
-# live_source republishes them on the laptop's ROS graph, and the link viewer shows
-#   forward camera | raw /local_costmap/costmap (robot at the /odom pose)
-#   per-topic rates (robot / link / laptop Hz, kB/s, latency, drops) | odom, costmap,
-#   camera_info, tf (camera pose vs the BEV's CAM_IN_BASE), link status
+# live_source republishes them on the laptop's ROS graph, and the link viewer shows two
+# windows:
+#   1. images:  forward camera + sittability heatmap | planner preview (navfn, as row 1
+#                 right of stream_demo.sh: cost-to-goal, path, heading, angular.z;
+#                 nothing published)
+#               raw forward camera | raw /local_costmap/costmap (robot at the /odom pose)
+#   2. statistics: per-topic rates (robot / link / laptop Hz, kB/s, latency, drops) |
+#               odom, costmap, camera_info, tf (camera pose vs the BEV's CAM_IN_BASE), link
 #
 #   ./demos/link_demo.sh                       # simulated robot (default bag below)
 #   ./demos/link_demo.sh --sim BAG [replay options, e.g. --rate 2 or --synthetic-costmap]
@@ -12,6 +16,9 @@
 #                                              #   ./glide_robot.sh deploy && ./glide_robot.sh start
 #   LIVE_ARGS="--max-rate /camera_up/depth/image_raw=3" ./demos/link_demo.sh   # live_source options
 #   VIEWER_ARGS="--headless --duration 30 --snapshot data/plots/link_demo.png" ./demos/link_demo.sh
+#   NAVFN=0 ./demos/link_demo.sh               # without the model/planner row (figure 1 row 1)
+#   AFFORDANCE_CKPT=data/runs/<run>/best.pt ./demos/link_demo.sh   # model for that row
+#                                              # (default: newest data/runs/*/best.pt)
 #
 # Simulation stands in for the robot exactly: the bag replay (cameras, camera_info, /odom,
 # the recorded costmap, /tf, /tf_static) and the real robot/glide_link_relay.py run on ROS
@@ -20,7 +27,8 @@
 # network is missing: everything goes over loopback, so rates and latency here are the
 # best case; the robot's Wi-Fi will be slower.
 #
-# Nothing here publishes /cmd_vel; it can't move the robot. Close the window to stop.
+# Nothing here publishes /cmd_vel; it can't move the robot. Close both windows to stop.
+# --snapshot X.png saves X.png (images) and X_stats.png (statistics).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source env/activate_ros.sh
@@ -69,5 +77,7 @@ echo "laptop side on domain $LAPTOP_DOMAIN: live_source <- $HOST:$PORT"
 # shellcheck disable=SC2086
 python -m glide_bridge.ros.live_source --host "$HOST" --port "$PORT" ${LIVE_ARGS:-} &
 PIDS+=($!)
+NAV_ARGS=()
+[[ "${NAVFN:-1}" != 0 ]] && NAV_ARGS=(--navfn ${AFFORDANCE_CKPT:+"$AFFORDANCE_CKPT"})
 # shellcheck disable=SC2086
-python -m glide_bridge.ros.link_viewer ${VIEWER_ARGS:-}
+python -m glide_bridge.ros.link_viewer ${NAV_ARGS[@]+"${NAV_ARGS[@]}"} ${VIEWER_ARGS:-}

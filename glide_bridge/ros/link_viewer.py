@@ -2,15 +2,28 @@
 """Live check of the robot -> relay -> laptop link: camera, raw costmap, rates and robot state.
 
 Subscribes on the laptop to what :mod:`glide_bridge.ros.live_source` republishes (the
-robot's own topic names) and to its link statistics, and shows one matplotlib window:
+robot's own topic names) and to its link statistics, and shows two matplotlib windows.
 
-====================================  ============================================
-forward camera (``/camera_up/color``)  raw ``/local_costmap/costmap`` (gray unknown,
-                                       viridis 0..100) with the robot at the latest
-                                       ``/odom`` pose
-per-topic rate table                   odometry, costmap, camera intrinsics, tf and
-                                       link details
-====================================  ============================================
+Figure 1, images (row 1 only with ``--navfn``):
+
+==============================================  ============================================
+forward camera + sittability heatmap (the       planner preview: navigation field toward the
+planner's input)                                BEV's hot cells (:mod:`src.nav.navfn`:
+                                                cost-to-goal, downhill arrows, lookahead
+                                                path, heading, the ``angular.z`` it would
+                                                send; nothing is published)
+raw forward camera (``/camera_up/color``)       raw ``/local_costmap/costmap`` (gray unknown,
+                                                viridis 0..100) with the robot at the latest
+                                                ``/odom`` pose
+==============================================  ============================================
+
+Figure 2, statistics: the per-topic rate table | robot state (odometry, costmap, camera
+intrinsics, tf and link details).
+
+``--navfn`` runs the affordance model and planner on what arrives through the link,
+exactly as ``demos/stream_demo.sh`` does on a bag replay
+(:class:`glide_bridge.ros.viewer.AffordanceWorker`). Its panels are stamped with the
+color frame they came from, so their latency is capture -> link -> model -> planner.
 
 Rate table columns, per topic:
 
@@ -34,6 +47,9 @@ Examples
     source env/activate_ros.sh
     python -m glide_bridge.ros.link_viewer
     python -m glide_bridge.ros.link_viewer --headless --duration 20 --snapshot data/plots/link.png
+    # -> data/plots/link.png (images) and data/plots/link_stats.png (statistics)
+    python -m glide_bridge.ros.link_viewer --navfn                 # + model and planner row
+    python -m glide_bridge.ros.link_viewer --navfn data/runs/<run>/best.pt
 
 Notes
 -----
@@ -255,39 +271,73 @@ def render_table(st: LinkState, now: float) -> str:
     return "\n".join(rows)
 
 
-def build_window(st: LinkState) -> tuple["matplotlib.figure.Figure", Callable[[int], list]]:
-    """The 2 x 2 figure and its refresh function (for ``FuncAnimation``)."""
+def build_windows(st: LinkState, nav: Sequence[Any] = ()
+                  ) -> tuple[list["matplotlib.figure.Figure"], list[Callable[[int], list]]]:
+    """The two figures and their refresh functions (for ``FuncAnimation``).
+
+    Parameters
+    ----------
+    st : LinkState
+    nav : sequence of glide_bridge.ros.viewer.StreamMonitor
+        Empty, or the (navfn, heatmap overlay) monitors from ``--navfn``.
+
+    Returns
+    -------
+    figs : [images, statistics]
+        Images: with ``nav``, row 1 = heatmap overlay | planner preview and row 2 = raw
+        color | raw costmap; without, only row 2. Statistics: the rate table | robot state.
+    updates : list of callable
+        One per figure: ``update(frame_index) -> []``.
+    """
     import matplotlib.pyplot as plt
 
     from src.nav.costmap_view import costmap_image
 
-    fig = plt.figure(figsize=(15, 10), layout="constrained")
-    fig.canvas.manager.set_window_title("Glide link: robot -> relay -> laptop")
-    gs = fig.add_gridspec(2, 2, height_ratios=[3, 2])
-    ax_rgb, ax_cm = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1])
-    ax_tab, ax_det = fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])
-    for a in (ax_rgb, ax_cm, ax_tab, ax_det):
+    # --- figure 1: images
+    n_rows = 2 if nav else 1
+    fig = plt.figure(figsize=(14, 11 if nav else 5.8), layout="constrained")
+    fig.canvas.manager.set_window_title("Glide link: camera, model, planner, costmap")
+    gs = fig.add_gridspec(n_rows, 2)
+    raw_row = n_rows - 1
+    ax_rgb, ax_cm = fig.add_subplot(gs[raw_row, 0]), fig.add_subplot(gs[raw_row, 1])
+    for a in (ax_rgb, ax_cm):
         a.set_xticks([]); a.set_yticks([])
-    for a in (ax_tab, ax_det):
-        a.set_axis_off()
     im_rgb = ax_rgb.imshow(np.zeros((2, 2, 3), np.uint8))
     im_cm = ax_cm.imshow(np.zeros((2, 2, 3), np.uint8))
     ax_rgb.set_title(f"{COLOR}: waiting ...", fontsize=10)
     ax_cm.set_title(f"{COSTMAP}: waiting ...", fontsize=10)
+    shown = {"rgb": -1, "cm": -1}
+    nav_panels: list[tuple[Any, Any, Any, str, list[int]]] = []   # (monitor, ax, im, label, [shown])
+    if nav:
+        navfn_m, heat_m = nav
+        for col, m, label in ((0, heat_m, "color + sittability heatmap (planner input)"),
+                              (1, navfn_m, "planner preview: cost-to-goal, path, heading")):
+            ax = fig.add_subplot(gs[0, col])
+            ax.set_xticks([]); ax.set_yticks([])
+            ax.set_title(f"{label}: waiting for color, depth, camera_info, odom, costmap ...",
+                         fontsize=10)
+            nav_panels.append((m, ax, ax.imshow(np.zeros((2, 2, 3), np.uint8)), label, [-1]))
+
+    # --- figure 2: statistics
+    fig_s = plt.figure(figsize=(15, 3.0), layout="constrained")
+    fig_s.canvas.manager.set_window_title("Glide link: statistics")
+    gs_s = fig_s.add_gridspec(1, 2)
+    ax_tab, ax_det = fig_s.add_subplot(gs_s[0, 0]), fig_s.add_subplot(gs_s[0, 1])
+    for a in (ax_tab, ax_det):
+        a.set_axis_off()
     txt_tab = ax_tab.text(0, 1, "", family="monospace", fontsize=9, va="top", ha="left",
                           transform=ax_tab.transAxes)
     txt_det = ax_det.text(0, 1, "", family="monospace", fontsize=9, va="top", ha="left",
                           transform=ax_det.transAxes)
     ax_tab.set_title("topic rates through the link", fontsize=10, loc="left")
     ax_det.set_title("robot state", fontsize=10, loc="left")
-    shown = {"rgb": -1, "cm": -1}
 
     def set_image(ax: Any, im: Any, img: npt.NDArray[np.uint8]) -> None:
         if im.get_array().shape[:2] != img.shape[:2]:
             im.set_extent((-0.5, img.shape[1] - 0.5, img.shape[0] - 0.5, -0.5))
         im.set_data(img)
 
-    def update(_: int) -> list:
+    def update_images(_: int) -> list:
         now = time.time()
         with st.lock:
             rgb, cm, odom = st.rgb, st.costmap, st.odom
@@ -308,11 +358,23 @@ def build_window(st: LinkState) -> tuple["matplotlib.figure.Figure", Callable[[i
             set_image(ax_cm, im_cm, costmap_image(occ, origin, res, pose))
             hz, _ = st.meters[COSTMAP].summary(now)
             ax_cm.set_title(f"{COSTMAP} ({frame})  #{n}  {hz:.1f} Hz", fontsize=10)
+        for m, ax, im, label, last in nav_panels:
+            item = m.latest()
+            if item is None or item[0] == last[0]:
+                continue
+            last[0] = item[0]
+            set_image(ax, im, item[1])
+            ax.set_title(f"{label}  #{item[0]}  {m.fps():.1f} Hz  "
+                         f"latency {m.last_latency() * 1e3:.0f} ms", fontsize=10)
+        return []
+
+    def update_stats(_: int) -> list:
+        now = time.time()
         txt_tab.set_text(render_table(st, now))
         txt_det.set_text(render_details(st, now))
         return []
 
-    return fig, update
+    return [fig, fig_s], [update_images, update_stats]
 
 
 def parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str]]:
@@ -322,6 +384,10 @@ def parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str
     p.add_argument("--snapshot", type=Path, help="save the window to this PNG on exit")
     p.add_argument("--headless", action="store_true",
                    help="no window: refresh offscreen (use with --duration and --snapshot)")
+    p.add_argument("--navfn", nargs="?", const="latest", default=None, metavar="CKPT",
+                   help="add a row with the planner (src.nav.navfn) on the affordance model's "
+                        "hot cells, and the heatmap; CKPT defaults to the newest "
+                        "data/runs/*/best.pt. Publishes nothing")
     return p.parse_known_args(argv)
 
 
@@ -344,6 +410,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     from .image_msgs import image_to_numpy
 
     st = LinkState()
+    worker = None
+    nav: list[Any] = []
+    if args.navfn is not None:
+        from src.model.infer import latest_checkpoint
+
+        from ..topics import CameraStream
+        from .viewer import AffordanceWorker, StreamMonitor
+        ckpt = latest_checkpoint() if args.navfn == "latest" else Path(args.navfn)
+        print(f"affordance model: {ckpt}")
+        heat, bev_m, cost, cost_heat, navfn = (
+            StreamMonitor(CameraStream(name, topic, "color"))
+            for name, topic in (("up_heatmap", COLOR), ("up_bev", DEPTH), ("costmap", COSTMAP),
+                                ("costmap_heat", COSTMAP), ("navfn", COSTMAP)))
+        worker = AffordanceWorker(ckpt, heat, bev_m, cost, cost_heat, navfn)
+        nav = [navfn, heat]
     rclpy.init(args=["link_viewer", *ros_args])
     node = Node("glide_link_viewer")
 
@@ -353,6 +434,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         with st.lock:
             st.n_rgb += 1
             st.rgb = (st.n_rgb, rgb)
+        if worker is not None:
+            worker.add_color(rgb, _stamp(msg))
+
+    def on_depth(msg: Image) -> None:
+        st.meters[DEPTH].add(_stamp(msg))
+        if worker is not None:
+            worker.add_depth(image_to_numpy(msg), _stamp(msg))         # (H, W) uint16 mm
 
     def on_costmap(msg: OccupancyGrid) -> None:
         st.meters[COSTMAP].add(_stamp(msg))
@@ -363,16 +451,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             st.n_costmap += 1
             st.costmap = (st.n_costmap, occ, np.array([o.x, o.y]), float(msg.info.resolution),
                           msg.header.frame_id)
+        if worker is not None:
+            worker.set_costmap(_stamp(msg), occ, np.array([o.x, o.y]), float(msg.info.resolution))
 
     def on_odom(msg: Odometry) -> None:
         st.meters[ODOM].add(_stamp(msg))
         with st.lock:
             st.odom = msg
+        if worker is not None:
+            p, q = msg.pose.pose.position, msg.pose.pose.orientation
+            yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y ** 2 + q.z ** 2))
+            worker.add_odom(_stamp(msg), np.array([p.x, p.y, yaw]))
 
     def on_info(msg: CameraInfo) -> None:
         st.meters[COLOR_INFO].add(_stamp(msg))
         with st.lock:
             st.info = msg
+        if worker is not None:
+            worker.set_k(np.array(msg.k, float).reshape(3, 3))
 
     def on_tf(msg: TFMessage, static: bool) -> None:
         topic = TF_STATIC if static else TF
@@ -390,7 +486,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     sensor = qos_profile_sensor_data          # best effort: matches both kinds of publisher
     node.create_subscription(Image, COLOR, on_color, sensor)
-    node.create_subscription(Image, DEPTH, lambda m: st.meters[DEPTH].add(_stamp(m)), sensor)
+    node.create_subscription(Image, DEPTH, on_depth, sensor)
     node.create_subscription(CameraInfo, COLOR_INFO, on_info, sensor)
     node.create_subscription(Odometry, ODOM, on_odom, sensor)
     node.create_subscription(OccupancyGrid, COSTMAP, on_costmap, QoSProfile(depth=2))
@@ -411,31 +507,45 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     spin_thread = threading.Thread(target=spin, daemon=True)
     spin_thread.start()
-    fig, update = build_window(st)
+    if worker is not None:
+        worker.start()
+    figs, updates = build_windows(st, nav)
     t0 = time.time()
     try:
         if args.headless:
             while rclpy.ok() and (args.duration is None or time.time() - t0 < args.duration):
-                update(0)
+                for update in updates:
+                    update(0)
                 time.sleep(0.25)
         else:
-            anim = FuncAnimation(fig, update, interval=200, cache_frame_data=False)
+            anims = [FuncAnimation(f, u, interval=200, cache_frame_data=False)
+                     for f, u in zip(figs, updates)]
             if args.duration is not None:
-                closer = fig.canvas.new_timer(interval=int(args.duration * 1000))
+                closer = figs[0].canvas.new_timer(interval=int(args.duration * 1000))
                 closer.single_shot = True
-                closer.add_callback(lambda: (anim.event_source.stop(), plt.close(fig)))
+                closer.add_callback(lambda: ([a.event_source.stop() for a in anims],
+                                             plt.close("all")))
                 closer.start()
-            plt.show()
-            del anim
+            plt.show()                     # returns when both windows are closed
+            del anims
     except KeyboardInterrupt:
         pass
     finally:
         if args.snapshot:
-            update(0)
             args.snapshot.parent.mkdir(parents=True, exist_ok=True)
-            fig.savefig(args.snapshot, dpi=90)
-            print(f"saved {args.snapshot}")
+            paths = [args.snapshot, args.snapshot.with_name(args.snapshot.stem + "_stats"
+                                                            + args.snapshot.suffix)]
+            for f, u, path in zip(figs, updates, paths):
+                u(0)
+                f.savefig(path, dpi=90)
+                print(f"saved {path}")
         print(render_table(st, time.time()))
+        if worker is not None:
+            worker.stop()
+            print(f"navfn: {nav[0].fps():.1f} Hz, heatmap {nav[1].fps():.1f} Hz, "
+                  f"last latency {nav[0].last_latency() * 1e3:.0f} ms (capture -> planner)"
+                  if nav[0].latest() else "navfn: no output (missing depth, camera_info, odom "
+                  "or costmap, or costmap resolution != BEV cell)")
         executor.shutdown()
         if rclpy.ok():
             rclpy.shutdown()
