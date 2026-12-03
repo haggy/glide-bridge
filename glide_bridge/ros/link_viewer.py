@@ -19,7 +19,7 @@ raw forward camera (``/camera_up/color``)       raw ``/local_costmap/costmap`` (
 
 Figure 2, statistics: the per-topic rate table | robot state (odometry, costmap, camera
 intrinsics, tf and link details), and **Start / Pause / Stop** buttons that record
-figure 1 (only) to an H.264 MP4 (:class:`RecordControls`):
+figure 1's panels (only) to an H.264 MP4 (:class:`RecordControls`):
 
 - **Start** begins a new recording, or resumes a paused one right after its last frame.
 - **Pause** stops capturing; the frames so far are kept.
@@ -27,19 +27,24 @@ figure 1 (only) to an H.264 MP4 (:class:`RecordControls`):
   under the current directory (``--record-dir``). Closing the windows while recording
   also saves it.
 
-Video time follows wall time at ``--record-fps`` (default 10; frames repeat between
-redraws), minus the paused stretches, at ``--record-scale`` (default 0.5) of the canvas
-size; encoding runs on its own thread.
+The recording doesn't capture the window: a thread composes the same panels and titles
+off-screen with OpenCV/PIL (:class:`FrameComposer`, ``--record-width`` px wide, default
+1400) whenever one changes, so the video has every camera frame, costmap and model
+output at the rate they arrive, however slowly matplotlib redraws. Video time follows
+wall time at ``--record-fps`` (default 10; a frame is held until the next change),
+minus the paused stretches; encoding runs on its own thread.
 
-Redraw speed: figure 1 redraws only when something new arrived (a camera frame, a
-costmap, a model or planner output), with each image shrunk to its panel's pixel size
-first (OpenCV is much faster at that than matplotlib's resampling): ~270 ms per redraw
-on a 2x (Retina) screen on the Intel Mac, vs ~460 ms before, and figure 2 refreshes at
-2 Hz. The costmap panel's robot pose follows the costmap's rate (~5 Hz).
+Window speed: matplotlib needs ~300 ms to redraw figure 1 at Retina size on the Intel
+Mac (images ~230 ms, titles ~75 ms), so the window shows ~2-3 updates/s. It redraws only
+when a panel changed, with each image shrunk to its panel's pixel size first, and
+figure 2 refreshes at 2 Hz. The costmap panel's robot pose follows the costmap's rate
+(~5 Hz).
 
 ``--navfn`` runs the affordance model and planner on what arrives through the link,
 exactly as ``demos/stream_demo.sh`` does on a bag replay
-(:class:`glide_bridge.ros.viewer.AffordanceWorker`). Its panels are stamped with the
+(:class:`glide_bridge.ros.viewer.AffordanceWorker`), in a child process
+(:class:`~glide_bridge.ros.viewer.AffordanceProcess`) so its Python work never holds up
+the window (``--navfn-in-process`` for the old way). Its panels are stamped with the
 color frame they came from, so their latency is capture -> link -> model -> planner.
 When the goal (the hot cells) is lost, the planner panel keeps its last field for up to
 ``--max-planner-reset-delay-frames`` planner updates (default 20, ~5 s at 3-5 Hz; its
@@ -56,6 +61,7 @@ Rate table columns, per topic:
   network + decode).
 - **age ms**: median ``now - header.stamp`` here: capture to display, for topics with a
   header.
+- **drops**: ``seq`` gaps on uncapped topics (frames the relay replaced before sending).
 
 Clock offset: the robot's clock isn't synced to the laptop's (on 2026-12-03 it was ~7.4
 days behind), which would put days into link ms, age ms and the panels' latencies.
@@ -64,7 +70,6 @@ link's fastest trip) and, when it is over :data:`CLOCK_SYNC_S`, those numbers ar
 with it subtracted (marked ``*``; the LINK line in robot state shows the offset). They are
 then the time above the link's best case, a few to ~50 ms low. Under
 :data:`CLOCK_SYNC_S` (simulation, or a synced robot) nothing is subtracted.
-- **drops**: ``seq`` gaps on uncapped topics (frames the relay replaced before sending).
 
 Examples
 --------
@@ -99,7 +104,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, NamedTuple, Sequence
 
 import matplotlib
 import numpy as np
@@ -329,57 +334,236 @@ def render_table(st: LinkState, now: float) -> str:
     return "\n".join(rows)
 
 
-class RecordControls:
-    """Start / Pause / Stop buttons that record one figure to an MP4.
+NAV_HEAT_LABEL = "color + sittability heatmap (planner input)"
+NAV_PLAN_LABEL = "planner preview: cost-to-goal, path, heading"
+
+
+class Panel(NamedTuple):
+    """One image panel of figure 1, as :meth:`PanelSource.panels` returns it."""
+
+    row: int
+    col: int
+    key: tuple                                   # changes when the panel has new content
+    image: npt.NDArray[np.uint8] | None          # (H, W, 3) RGB, None while waiting
+    title: str
+
+
+class PanelSource:
+    """What figure 1 shows: each panel's newest image and title. Thread-safe.
+
+    Shared by the window and the recording, so both show the same thing.
 
     Parameters
     ----------
-    target : matplotlib.figure.Figure
-        Figure to record: every time it draws, its canvas is grabbed
-        (:class:`glide_bridge.ros.viewer.VideoRecorder`).
+    st : LinkState
+    nav : sequence of glide_bridge.ros.viewer.StreamMonitor
+        Empty, or the (navfn, heatmap overlay) monitors from ``--navfn``.
+    worker : AffordanceWorker or AffordanceProcess, optional
+        Its ``navfn_held`` count goes into the planner title while a lost goal's field is
+        held (``--max-planner-reset-delay-frames``).
+
+    Notes
+    -----
+    Layout: with ``nav``, row 0 = heatmap overlay | planner preview and row 1 = raw color
+    | raw costmap; without, only the raw row (row 0). The costmap image (with the robot at
+    the newest ``/odom`` pose) is rendered once per costmap message and cached.
+    """
+
+    def __init__(self, st: LinkState, nav: Sequence[Any] = (), worker: Any = None) -> None:
+        self.st, self.nav, self.worker = st, list(nav), worker
+        self.n_rows = 2 if nav else 1
+        self._cm: tuple[int, npt.NDArray[np.uint8]] | None = None    # (count, image)
+        self._lock = threading.Lock()
+
+    def _costmap_image(self, cm: tuple, odom: Any) -> npt.NDArray[np.uint8]:
+        from src.nav.costmap_view import costmap_image
+        with self._lock:
+            if self._cm is not None and self._cm[0] == cm[0]:
+                return self._cm[1]
+            n, occ, origin, res, _ = cm
+            pose = None
+            if odom is not None:
+                p, q = odom.pose.pose.position, odom.pose.pose.orientation
+                pose = np.array([p.x, p.y, math.atan2(2 * (q.w * q.z + q.x * q.y),
+                                                      1 - 2 * (q.y ** 2 + q.z ** 2))])
+            img: npt.NDArray[np.uint8] = costmap_image(occ, origin, res, pose)
+            self._cm = (n, img)
+            return img
+
+    def panels(self, now: float) -> list[Panel]:
+        """Every panel's current key, image and title (``now`` = ``time.time()``)."""
+        st = self.st
+        off = st.clock_offset()
+        star = "*" if off else ""
+        with st.lock:
+            rgb, cm, odom = st.rgb, st.costmap, st.odom
+        raw = self.n_rows - 1
+        out: list[Panel] = []
+        if rgb is None:
+            out.append(Panel(raw, 0, (-1,), None, f"{COLOR}: waiting ..."))
+        else:
+            hz, age = st.meters[COLOR].summary(now)
+            out.append(Panel(raw, 0, (rgb[0],), rgb[1],
+                             f"{COLOR}  #{rgb[0]}  {hz:.1f} Hz"
+                             + (f"  age {age - off * 1e3:.0f} ms{star}" if age is not None
+                                else "")))
+        if cm is None:
+            out.append(Panel(raw, 1, (-1,), None, f"{COSTMAP}: waiting ..."))
+        else:
+            hz, _ = st.meters[COSTMAP].summary(now)
+            out.append(Panel(raw, 1, (cm[0],), self._costmap_image(cm, odom),
+                             f"{COSTMAP} ({cm[4]})  #{cm[0]}  {hz:.1f} Hz"))
+        if self.nav:
+            navfn_m, heat_m = self.nav
+            for col, m, label in ((0, heat_m, NAV_HEAT_LABEL), (1, navfn_m, NAV_PLAN_LABEL)):
+                item = m.latest()
+                if item is None:
+                    out.append(Panel(0, col, (-1, 0), None, f"{label}: waiting for color, "
+                                     "depth, camera_info, odom, costmap ..."))
+                    continue
+                held = self.worker.navfn_held if self.worker is not None and col == 1 else 0
+                hold = (f"  [goal lost: holding {held}/{self.worker.navfn_hold_frames}]"
+                        if held else "")
+                out.append(Panel(0, col, (item[0], held), item[1],
+                                 f"{label}  #{item[0]}  {m.fps():.1f} Hz  latency "
+                                 f"{(m.last_latency() - off) * 1e3:.0f} ms{star}{hold}"))
+        return out
+
+
+class FrameComposer:
+    """Draw figure 1's panels into one RGB frame with OpenCV and PIL (no matplotlib).
+
+    Parameters
+    ----------
+    n_rows : int
+        Panel rows (2 columns each).
+    width : int
+        Frame width, px; the height keeps figure 1's aspect (14 x 11 in with the model
+        row, 14 x 5.8 in without).
+
+    Notes
+    -----
+    Each panel is a white cell: its title (DejaVu Sans, as matplotlib's default font)
+    centred in a strip at the top, the image scaled to fit below it, centred. A cell is
+    re-rendered only when its panel's key changes, so a frame costs a few ms plus one
+    resize per changed panel, against ~300 ms for redrawing figure 1 in matplotlib at
+    Retina size on the Intel Mac.
+    """
+
+    def __init__(self, n_rows: int, width: int = 1400) -> None:
+        import matplotlib.font_manager as fm
+        from PIL import ImageFont
+        self.n_rows = n_rows
+        w = width - width % 4
+        h = round(w * (11 if n_rows == 2 else 5.8) / 14)
+        self.size = (w, h - h % 2)
+        self.cell = (w // 2, self.size[1] // n_rows)                      # (W, H) px
+        self.title_h = max(16, round(self.cell[1] * 0.045))
+        self.font = ImageFont.truetype(fm.findfont("DejaVu Sans"), round(self.title_h * 0.62))
+        self._frame: npt.NDArray[np.uint8] = np.full((self.size[1], self.size[0], 3), 255,
+                                                     np.uint8)
+        self._keys: dict[tuple[int, int], tuple] = {}
+
+    def _cell(self, p: Panel) -> npt.NDArray[np.uint8]:
+        import cv2
+        from PIL import Image as PILImage, ImageDraw
+        cw, ch = self.cell
+        cell: npt.NDArray[np.uint8] = np.full((ch, cw, 3), 255, np.uint8)  # (H, W, 3) RGB
+        strip = PILImage.new("RGB", (cw, self.title_h), "white")
+        draw = ImageDraw.Draw(strip)
+        tw = draw.textlength(p.title, font=self.font)
+        draw.text(((cw - tw) / 2, self.title_h / 2), p.title, fill="black", font=self.font,
+                  anchor="lm")
+        cell[:self.title_h] = np.asarray(strip)
+        if p.image is not None:
+            ih, iw = p.image.shape[:2]
+            bw, bh = cw - 8, ch - self.title_h - 4                    # image box, px
+            sc = min(bw / iw, bh / ih)
+            nw, nh = max(1, round(iw * sc)), max(1, round(ih * sc))
+            img = cv2.resize(p.image, (nw, nh),
+                             interpolation=cv2.INTER_AREA if sc < 1 else cv2.INTER_LINEAR)
+            x0, y0 = (cw - nw) // 2, self.title_h + (bh - nh) // 2
+            cell[y0:y0 + nh, x0:x0 + nw] = img[..., :3]
+        return cell
+
+    def compose(self, panels: Sequence[Panel]) -> npt.NDArray[np.uint8] | None:
+        """The frame for these panels (a new array), or None if no panel changed."""
+        changed = [p for p in panels if self._keys.get((p.row, p.col)) != p.key]
+        if not changed:
+            return None
+        cw, ch = self.cell
+        for p in changed:
+            self._frame[p.row * ch:(p.row + 1) * ch, p.col * cw:(p.col + 1) * cw] = self._cell(p)
+            self._keys[(p.row, p.col)] = p.key
+        return self._frame.copy()
+
+
+class RecordControls:
+    """Start / Pause / Stop buttons that record figure 1's panels to an MP4.
+
+    Parameters
+    ----------
+    source : PanelSource
+        What to record; frames are composed off-screen by :class:`FrameComposer`.
     button_axes : sequence of 3 matplotlib.axes.Axes
-        Where the Start, Pause and Stop buttons go (on another figure).
+        Where the Start, Pause and Stop buttons go.
     out_dir : Path
         Recordings go to ``out_dir/link_<YYYY-mm-dd_HH-MM-SS>.mp4``.
     fps : float
         Video frame rate, frames/s.
-    scale : float
-        Video size relative to the canvas.
+    width : int
+        Video width, px.
 
     Notes
     -----
     States: idle -> (Start) recording <-> (Pause / Start) paused -> (Stop) idle. Stop is
     also called on exit, so a recording still running when the windows close is saved.
+
+    While recording, a thread polls ``source`` every 20 ms and adds a frame whenever a
+    panel changed, independent of the window: the video gets every camera frame, costmap
+    and model output at the rate they arrive here, however slowly matplotlib redraws.
     """
 
-    def __init__(self, target: "matplotlib.figure.Figure", button_axes: Sequence[Any],
-                 out_dir: Path, fps: float, scale: float = 0.5) -> None:
+    def __init__(self, source: PanelSource, button_axes: Sequence[Any], out_dir: Path,
+                 fps: float, width: int = 1400) -> None:
         from matplotlib.widgets import Button
-        self.target, self.out_dir, self.fps, self.scale = target, out_dir, fps, scale
+        self.source, self.out_dir, self.fps, self.width = source, out_dir, fps, width
         self.recorder: Any = None                 # VideoRecorder while recording/paused
+        self.n_composed = 0
         self.message = "not recording"
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
         colors = (("#c8e6c9", "#a5d6a7"), ("#fff3c4", "#ffe082"), ("#ffcdd2", "#ef9a9a"))
         self.buttons = [Button(ax, label, color=c, hovercolor=h)
                         for ax, label, (c, h) in zip(button_axes, ("Start", "Pause", "Stop"),
                                                      colors)]
         for b, cb in zip(self.buttons, (self.start, self.pause, self.stop)):
             b.on_clicked(lambda _e, cb=cb: cb())
-        target.canvas.mpl_connect("draw_event", self._on_draw)
 
-    def _on_draw(self, _event: Any) -> None:
-        if self.recorder is not None:
-            self.recorder.grab(self.target)
+    def _compose_loop(self, rec: Any) -> None:
+        composer = FrameComposer(self.source.n_rows, self.width)
+        while not self._stop.wait(0.02):
+            if rec.paused:
+                continue
+            frame = composer.compose(self.source.panels(time.time()))
+            if frame is not None:
+                rec.add_frame(frame)
+                self.n_composed += 1
 
     def start(self) -> None:
         """Start a new recording, or resume the paused one."""
         if self.recorder is None:
             from .viewer import VideoRecorder
             path = self.out_dir / f"link_{time.strftime('%Y-%m-%d_%H-%M-%S')}.mp4"
-            self.recorder = VideoRecorder(path, self.fps, self.scale)
+            self.recorder = VideoRecorder(path, self.fps)
+            self.n_composed = 0
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._compose_loop, args=(self.recorder,),
+                                            daemon=True)
+            self._thread.start()
             print(f"recording figure 1 to {path}")
         else:
             self.recorder.resume()
-        self.target.canvas.draw_idle()
 
     def pause(self) -> None:
         """Freeze capture, keeping the frames so far."""
@@ -391,9 +575,12 @@ class RecordControls:
         if self.recorder is None:
             return
         rec, self.recorder = self.recorder, None
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
         rec.close()
-        self.message = (f"saved {rec.path} ({rec.seconds:.1f} s)" if rec.n_written
-                        else "nothing recorded")
+        self.message = (f"saved {rec.path} ({rec.seconds:.1f} s, {self.n_composed} distinct "
+                        f"frames)" if rec.n_written else "nothing recorded")
 
     def status(self) -> str:
         """One line for the statistics figure."""
@@ -401,66 +588,50 @@ class RecordControls:
         if rec is None:
             return self.message
         state = "PAUSED" if rec.paused else "REC"
-        return f"{state}  {rec.seconds:5.1f} s  -> {rec.path.name}"
+        return f"{state}  {rec.seconds:5.1f} s  {self.n_composed} frames  -> {rec.path.name}"
 
 
-def build_windows(st: LinkState, nav: Sequence[Any] = (), worker: Any = None,
-                  record_dir: Path = Path("data/plots/recordings"), record_fps: float = 10.0,
-                  record_scale: float = 0.5) -> tuple[list["matplotlib.figure.Figure"], list[Callable[[int], list]],
+def build_windows(source: PanelSource, record_dir: Path = Path("data/plots/recordings"),
+                  record_fps: float = 10.0, record_width: int = 1400
+                  ) -> tuple[list["matplotlib.figure.Figure"], list[Callable[[int], list]],
                              RecordControls]:
     """The two figures and their refresh functions.
 
     Parameters
     ----------
-    st : LinkState
-    nav : sequence of glide_bridge.ros.viewer.StreamMonitor
-        Empty, or the (navfn, heatmap overlay) monitors from ``--navfn``.
-    worker : glide_bridge.ros.viewer.AffordanceWorker, optional
-        Its ``navfn_held`` count is shown in the planner title while a lost goal's field
-        is held (``--max-planner-reset-delay-frames``).
+    source : PanelSource
+        Figure 1's panels (and the link state, for figure 2).
+    record_dir, record_fps, record_width
+        Where and how the Start / Pause / Stop buttons record (:class:`RecordControls`).
 
     Returns
     -------
     figs : [images, statistics]
-        Images: with ``nav``, row 1 = heatmap overlay | planner preview and row 2 = raw
-        color | raw costmap; without, only row 2. Statistics: the rate table | robot state.
+        Images: the panels of ``source``. Statistics: the rate table | robot state, and
+        the recording buttons.
     updates : list of callable
         One per figure, ``update(frame_index) -> list``. The images figure's returns the
         panels it changed: redraw only when it isn't empty. The statistics one always
         changes its text (returns ``[]``; redraw it on a timer).
     controls : RecordControls
-        The statistics figure's Start / Pause / Stop buttons, recording the images
-        figure to ``record_dir`` at ``record_fps``.
     """
+    import cv2
     import matplotlib.pyplot as plt
 
-    from src.nav.costmap_view import costmap_image
-
+    st = source.st
     # --- figure 1: images
-    n_rows = 2 if nav else 1
-    fig = plt.figure(figsize=(14, 11 if nav else 5.8), layout="constrained")
+    n_rows = source.n_rows
+    fig = plt.figure(figsize=(14, 11 if n_rows == 2 else 5.8), layout="constrained")
     fig.canvas.manager.set_window_title("Glide link: camera, model, planner, costmap")
     gs = fig.add_gridspec(n_rows, 2)
-    raw_row = n_rows - 1
-    ax_rgb, ax_cm = fig.add_subplot(gs[raw_row, 0]), fig.add_subplot(gs[raw_row, 1])
-    for a in (ax_rgb, ax_cm):
-        a.set_xticks([]); a.set_yticks([])
-    im_rgb = ax_rgb.imshow(np.zeros((2, 2, 4), np.uint8), interpolation="nearest")
-    im_cm = ax_cm.imshow(np.zeros((2, 2, 4), np.uint8), interpolation="nearest")
-    ax_rgb.set_title(f"{COLOR}: waiting ...", fontsize=10)
-    ax_cm.set_title(f"{COSTMAP}: waiting ...", fontsize=10)
-    shown = {"rgb": -1, "cm": -1}
-    nav_panels: list[tuple[Any, Any, Any, str, list[int]]] = []   # (monitor, ax, im, label, [shown, held])
-    if nav:
-        navfn_m, heat_m = nav
-        for col, m, label in ((0, heat_m, "color + sittability heatmap (planner input)"),
-                              (1, navfn_m, "planner preview: cost-to-goal, path, heading")):
-            ax = fig.add_subplot(gs[0, col])
-            ax.set_xticks([]); ax.set_yticks([])
-            ax.set_title(f"{label}: waiting for color, depth, camera_info, odom, costmap ...",
-                         fontsize=10)
-            nav_panels.append((m, ax, ax.imshow(np.zeros((2, 2, 4), np.uint8),
-                                                interpolation="nearest"), label, [-1, 0]))
+    axes: dict[tuple[int, int], tuple[Any, Any]] = {}                 # (row, col) -> (ax, im)
+    for p in source.panels(time.time()):
+        ax = fig.add_subplot(gs[p.row, p.col])
+        ax.set_xticks([]); ax.set_yticks([])
+        ax.set_title(p.title, fontsize=10)
+        axes[(p.row, p.col)] = (ax, ax.imshow(np.zeros((2, 2, 4), np.uint8),
+                                              interpolation="nearest"))
+    shown: dict[tuple[int, int], tuple] = {}
 
     # Constrained layout re-measures every title on every draw (~10 ms each at 2x); the
     # slots only move when the window is resized, so lay out on the first draw and on
@@ -486,8 +657,8 @@ def build_windows(st: LinkState, nav: Sequence[Any] = (), worker: Any = None,
     gs_s = fig_s.add_gridspec(2, 2, height_ratios=[1, 0.13])
     ax_tab, ax_det = fig_s.add_subplot(gs_s[0, 0]), fig_s.add_subplot(gs_s[0, 1])
     gs_b = gs_s[1, :].subgridspec(1, 5, width_ratios=[1, 1, 1, 0.2, 9])
-    controls = RecordControls(fig, [fig_s.add_subplot(gs_b[0, i]) for i in range(3)],
-                              record_dir, record_fps, record_scale)
+    controls = RecordControls(source, [fig_s.add_subplot(gs_b[0, i]) for i in range(3)],
+                              record_dir, record_fps, record_width)
     ax_rec = fig_s.add_subplot(gs_b[0, 4])
     ax_rec.set_axis_off()
     txt_rec = ax_rec.text(0, 0.5, "", family="monospace", fontsize=10, va="center",
@@ -500,8 +671,6 @@ def build_windows(st: LinkState, nav: Sequence[Any] = (), worker: Any = None,
                           transform=ax_det.transAxes)
     ax_tab.set_title("topic rates through the link", fontsize=10, loc="left")
     ax_det.set_title("robot state", fontsize=10, loc="left")
-
-    import cv2
 
     def set_image(ax: Any, im: Any, img: npt.NDArray[np.uint8]) -> None:
         """Show an RGB image, shrunk to the panel's pixel size and as RGBA.
@@ -526,45 +695,15 @@ def build_windows(st: LinkState, nav: Sequence[Any] = (), worker: Any = None,
         im.set_data(rgba)
 
     def update_images(_: int) -> list:
-        now = time.time()
-        off = st.clock_offset()
-        star = "*" if off else ""
         changed: list = []
-        with st.lock:
-            rgb, cm, odom = st.rgb, st.costmap, st.odom
-        if rgb is not None and rgb[0] != shown["rgb"]:
-            shown["rgb"] = rgb[0]
-            set_image(ax_rgb, im_rgb, rgb[1])
-            hz, age = st.meters[COLOR].summary(now)
-            ax_rgb.set_title(f"{COLOR}  #{rgb[0]}  {hz:.1f} Hz"
-                             + (f"  age {age - off * 1e3:.0f} ms{star}" if age is not None
-                                else ""), fontsize=10)
-            changed.append(im_rgb)
-        if cm is not None and cm[0] != shown["cm"]:
-            shown["cm"] = cm[0]
-            changed.append(im_cm)
-            n, occ, origin, res, frame = cm
-            pose = None
-            if odom is not None:
-                p, q = odom.pose.pose.position, odom.pose.pose.orientation
-                pose = np.array([p.x, p.y, math.atan2(2 * (q.w * q.z + q.x * q.y),
-                                                      1 - 2 * (q.y ** 2 + q.z ** 2))])
-            set_image(ax_cm, im_cm, costmap_image(occ, origin, res, pose))
-            hz, _ = st.meters[COSTMAP].summary(now)
-            ax_cm.set_title(f"{COSTMAP} ({frame})  #{n}  {hz:.1f} Hz", fontsize=10)
-        for i, (m, ax, im, label, last) in enumerate(nav_panels):
-            item = m.latest()
-            held = worker.navfn_held if worker is not None and i == 1 else 0
-            if item is None or (item[0] == last[0] and held == last[1]):
+        for p in source.panels(time.time()):
+            if shown.get((p.row, p.col)) == p.key:
                 continue
-            if item[0] != last[0]:
-                set_image(ax, im, item[1])
-            last[:] = [item[0], held]
-            hold = (f"  [goal lost: holding {held}/{worker.navfn_hold_frames}]"
-                    if held else "")
-            ax.set_title(f"{label}  #{item[0]}  {m.fps():.1f} Hz  "
-                         f"latency {(m.last_latency() - off) * 1e3:.0f} ms{star}{hold}",
-                         fontsize=10)
+            shown[(p.row, p.col)] = p.key
+            ax, im = axes[(p.row, p.col)]
+            if p.image is not None:
+                set_image(ax, im, p.image)
+            ax.set_title(p.title, fontsize=10)
             changed.append(im)
         return changed
 
@@ -573,7 +712,7 @@ def build_windows(st: LinkState, nav: Sequence[Any] = (), worker: Any = None,
         txt_tab.set_text(render_table(st, now))
         txt_det.set_text(render_details(st, now))
         line = controls.status()
-        txt_rec.set_text(("\u25cf " if line.startswith("REC") else "") + "figure 1 video: " + line)
+        txt_rec.set_text(("● " if line.startswith("REC") else "") + "figure 1 video: " + line)
         txt_rec.set_color("#c62828" if line.startswith("REC") else "black")
         return []
 
@@ -600,9 +739,12 @@ def parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str
                         "(default: %(default)s, relative to the current directory)")
     p.add_argument("--record-fps", type=float, default=10.0,
                    help="video frame rate of those recordings (default: %(default)s)")
-    p.add_argument("--record-scale", type=float, default=0.5,
-                   help="video size relative to the window's canvas, which is 2x its "
-                        "on-screen size on a Retina screen (default: %(default)s)")
+    p.add_argument("--record-width", type=int, default=1400,
+                   help="video width, px; the height follows figure 1's aspect "
+                        "(default: %(default)s)")
+    p.add_argument("--navfn-in-process", action="store_true",
+                   help="with --navfn: run the model in the viewer's process (as before) "
+                        "instead of its own; for comparison")
     return p.parse_known_args(argv)
 
 
@@ -631,15 +773,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         from src.model.infer import latest_checkpoint
 
         from ..topics import CameraStream
-        from .viewer import AffordanceWorker, StreamMonitor
+        from .viewer import AffordanceProcess, AffordanceWorker, StreamMonitor
         ckpt = latest_checkpoint() if args.navfn == "latest" else Path(args.navfn)
-        print(f"affordance model: {ckpt}")
-        heat, bev_m, cost, cost_heat, navfn = (
-            StreamMonitor(CameraStream(name, topic, "color"))
-            for name, topic in (("up_heatmap", COLOR), ("up_bev", DEPTH), ("costmap", COSTMAP),
-                                ("costmap_heat", COSTMAP), ("navfn", COSTMAP)))
-        worker = AffordanceWorker(ckpt, heat, bev_m, cost, cost_heat, navfn,
-                                  navfn_hold_frames=args.max_planner_reset_delay_frames)
+        print(f"affordance model: {ckpt}"
+              + (" (in this process)" if args.navfn_in_process else " (own process)"))
+        heat, navfn = (StreamMonitor(CameraStream(name, topic, "color"))
+                       for name, topic in (("up_heatmap", COLOR), ("navfn", COSTMAP)))
+        hold = args.max_planner_reset_delay_frames
+        worker = (AffordanceWorker(ckpt, heat, None, None, None, navfn, navfn_hold_frames=hold)
+                  if args.navfn_in_process else
+                  AffordanceProcess(ckpt, {"heat": heat, "navfn": navfn}, hold))
         nav = [navfn, heat]
     rclpy.init(args=["link_viewer", *ros_args])
     node = Node("glide_link_viewer")
@@ -725,16 +868,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     spin_thread.start()
     if worker is not None:
         worker.start()
-    figs, updates, controls = build_windows(st, nav, worker, args.record_dir,
-                                            args.record_fps, args.record_scale)
+    figs, updates, controls = build_windows(PanelSource(st, nav, worker), args.record_dir,
+                                            args.record_fps, args.record_width)
     t0 = time.time()
     try:
         if args.headless:
             while rclpy.ok() and (args.duration is None or time.time() - t0 < args.duration):
-                changed = updates[0](0)
-                updates[1](0)
-                if changed and controls.recorder is not None:
-                    figs[0].canvas.draw()      # no GUI redraws: draw for the recording
+                for update in updates:
+                    update(0)
                 time.sleep(0.1)
         else:
             # figure 1: poll at 10 Hz, redraw only when a panel changed (draw_idle

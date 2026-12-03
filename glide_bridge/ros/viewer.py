@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import multiprocessing
 import sys
 import threading
 import time
@@ -117,13 +118,16 @@ class VideoRecorder:
 
     Notes
     -----
-    Recording starts at the first :meth:`grab`. Each grab copies the canvas (on the
-    calling, GUI thread: ~10 ms) and hands it to an encoder thread, which writes it as
-    many times as are due, ``n_due = floor((t - t0) * fps) + 1 - n_written``, so video
-    time tracks wall time even when redraws are slow or late. Resizing, colour conversion
-    and encoding happen on that thread (OpenCV releases the GIL), so they never hold up
-    the GUI. If the encoder falls behind, older pending canvases are replaced by newer
-    ones. Frames keep the size of the first grab (later ones are resized; H.264 needs
+    Recording starts at the first :meth:`grab` / :meth:`add_frame`. Each hands a frame
+    (for :meth:`grab`, a copy of the canvas: ~10 ms on the GUI thread) to an encoder
+    thread, stamped with the number of video frames due by then,
+    ``due = floor((t - t0) * fps) + 1``. The encoder fills video time up to ``due - 1``
+    with the previous frame (what was on screen until now) and writes the new one at
+    ``due``, so video time tracks wall time however irregularly frames arrive; at
+    :meth:`close` the last frame is held until the stop time. Resizing, colour
+    conversion and encoding happen on that thread (OpenCV releases the GIL), so they
+    never hold up the caller. If the encoder falls behind, a pending frame is replaced by
+    a newer one. Frames keep the size of the first (later ones are resized; H.264 needs
     even sizes, so it is rounded down).
 
     :meth:`pause` stops writing; :meth:`resume` moves ``t0`` forward by the time spent
@@ -142,8 +146,9 @@ class VideoRecorder:
         self._paused_at: float | None = None      # wall time of pause(), s
         self.n_written = 0
         self.error: str | None = None
-        # newest pending (frame count due, (H, W, 4) uint8 RGBA canvas copy)
+        # newest pending (frames due, (H, W, 4) RGBA or (H, W, 3) RGB uint8 frame)
         self._pending: tuple[int, np.ndarray] | None = None
+        self._last: np.ndarray | None = None     # last written frame, (h, w, 3) BGR
         self._cv = threading.Condition()
         self._closing = False
         self._thread = threading.Thread(target=self._encode_loop, daemon=True)
@@ -189,15 +194,23 @@ class VideoRecorder:
 
     def grab(self, fig: "matplotlib.figure.Figure") -> None:
         """Queue the figure's last drawn canvas, to be repeated as wall time requires."""
+        if self._paused_at is None and not self._closing:
+            self.add_frame(np.array(fig.canvas.buffer_rgba()))     # (H, W, 4) uint8 copy
+
+    def add_frame(self, frame: np.ndarray) -> None:
+        """Queue a frame shown from now on: (H, W, 4) RGBA or (H, W, 3) RGB uint8.
+
+        The caller must not modify ``frame`` afterwards (it is encoded on another
+        thread).
+        """
         if self._paused_at is not None or self._closing:
             return
         now = time.time()
         if self._t0 is None:
             self._t0 = now
         due = int((now - self._t0) * self.fps) + 1                 # total frames by now
-        rgba: np.ndarray = np.array(fig.canvas.buffer_rgba())      # (H, W, 4) uint8 copy
         with self._cv:
-            self._pending = (due, rgba)
+            self._pending = (due, frame)
             self._cv.notify()
 
     def _encode_loop(self) -> None:
@@ -217,22 +230,34 @@ class VideoRecorder:
                     h, w = rgba.shape[:2]
                     w, h = int(w * self.scale), int(h * self.scale)
                     self._open((w - w % 2, h - h % 2))
-                bgr: np.ndarray = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)   # (H, W, 3) uint8
+                bgr: np.ndarray = cv2.cvtColor(                           # (H, W, 3) uint8
+                    rgba, cv2.COLOR_RGBA2BGR if rgba.shape[2] == 4 else cv2.COLOR_RGB2BGR)
                 if bgr.shape[1::-1] != self._size:
                     bgr = cv2.resize(bgr, self._size, interpolation=cv2.INTER_AREA)
-                for _ in range(max(due - self.n_written, 0)):
+                self._fill(due - 1)                       # until now: the previous frame
+                if due > self.n_written:
                     self._writer.write(bgr)
                     self.n_written += 1
+                self._last = bgr
             except Exception as exc:                    # report once, keep the GUI alive
                 self.error = f"{type(exc).__name__}: {exc}"
                 print(f"video {self.path}: {self.error}", file=sys.stderr)
 
+    def _fill(self, n: int) -> None:
+        """Repeat the last written frame until ``n`` frames are written."""
+        while self._last is not None and self.n_written < n:
+            self._writer.write(self._last)
+            self.n_written += 1
+
     def close(self) -> None:
         """Encode what is pending, finish the file and print what was written."""
+        t_end = self._paused_at or time.time()
         with self._cv:
             self._closing = True
             self._cv.notify()
         self._thread.join()
+        if self._writer is not None and self._t0 is not None and self.error is None:
+            self._fill(int((t_end - self._t0) * self.fps) + 1)    # hold the last frame
         if self._writer is None:
             print(f"no video written to {self.path} (nothing was drawn)")
             return
@@ -514,8 +539,9 @@ class AffordanceWorker:
     ----------
     ckpt : Path
         AffordGlide checkpoint.
-    heat_out, bev_out : StreamMonitor
-        Receive the overlay and BEV images (``rgb8``), stamped with the color frame.
+    heat_out, bev_out : StreamMonitor or None
+        Receive the overlay and BEV images (``rgb8``), stamped with the color frame. Any
+        output may be None (or a sink with ``discard = True``): it is then not rendered.
     cost_out, cost_heat_out : StreamMonitor, optional
         If given, receive the costmap and the costmap after
         :func:`src.model.bev.bev2costmap` (``rgb8``, from
@@ -548,7 +574,8 @@ class AffordanceWorker:
     costmap is seconds ahead of the depth frame being processed.
     """
 
-    def __init__(self, ckpt: Path, heat_out: StreamMonitor, bev_out: StreamMonitor,
+    def __init__(self, ckpt: Path, heat_out: StreamMonitor | None,
+                 bev_out: StreamMonitor | None,
                  cost_out: StreamMonitor | None = None,
                  cost_heat_out: StreamMonitor | None = None,
                  navfn_out: StreamMonitor | None = None, navfn_hold_frames: int = 0) -> None:
@@ -630,13 +657,16 @@ class AffordanceWorker:
                                   default=None)
                     odom = min(self._odom, key=lambda o: abs(o[0] - depth[0]), default=None)
             heat: np.ndarray = self.predict(rgb)                   # (H, W) in [0, 1]
-            self.heat_out.add(overlay(rgb, heat), "rgb8", stamp)
+            if _wanted(self.heat_out):
+                self.heat_out.add(overlay(rgb, heat), "rgb8", stamp)
             if depth is None or k is None or depth[1].shape != rgb.shape[:2]:
                 continue
             frame = UpFrame(0.0, rgb, depth[1], k, depth[0] - stamp)
             bev_rgb, (bev_heat,), _ = bev(frame, [heat])
-            self.bev_out.add(render_bev(bev_rgb, bev_heat), "rgb8", stamp)
-            if self.cost_out is None or costmap is None or odom is None:
+            if _wanted(self.bev_out):
+                self.bev_out.add(render_bev(bev_rgb, bev_heat), "rgb8", stamp)
+            if (not any(map(_wanted, (self.cost_out, self.cost_heat_out, self.navfn_out)))
+                    or costmap is None or odom is None):
                 continue
             _, occ, origin, res = costmap
             if abs(res - CELL) > 1e-6:
@@ -648,9 +678,12 @@ class AffordanceWorker:
             pose = odom[1]
             altered = bev2costmap(bev_heat, occ.copy(), res, pose, origin)
             hot: np.ndarray = altered == HEAT_PLACEHOLDER_VAL             # (H, W) bool
-            self.cost_out.add(costmap_image(occ, origin, res, pose), "rgb8", stamp)
-            self.cost_heat_out.add(costmap_image(occ, origin, res, pose, hot), "rgb8", stamp)
-            if self.navfn_out is not None:
+            if _wanted(self.cost_out):
+                self.cost_out.add(costmap_image(occ, origin, res, pose), "rgb8", stamp)
+            if _wanted(self.cost_heat_out):
+                self.cost_heat_out.add(costmap_image(occ, origin, res, pose, hot), "rgb8",
+                                       stamp)
+            if _wanted(self.navfn_out):
                 cost = step_costs(altered)
                 D = cost_to_goal(cost, seat_goals(hot, cost, res), res)
                 grad = gradient(D)
@@ -664,6 +697,170 @@ class AffordanceWorker:
                                    "rgb8", stamp)
                 self._navfn_showing_goal = has_goal
                 self.navfn_held = 0              # after add: the title tracks the image
+
+
+def _wanted(sink: object) -> bool:
+    """True if an :class:`AffordanceWorker` output should be rendered."""
+    return sink is not None and not getattr(sink, "discard", False)
+
+
+class _QueueSink:
+    """:class:`StreamMonitor` stand-in in the model process: forwards images to the parent."""
+
+    discard = False
+
+    def __init__(self, name: str, q: "multiprocessing.Queue") -> None:
+        self.name, self.q = name, q
+
+    def add(self, img: np.ndarray, encoding: str, stamp_s: float) -> None:
+        self.q.put(("img", self.name, img, encoding, stamp_s))
+
+
+def _affordance_main(ckpt: Path, hold: int, outputs: list[str],
+                     in_q: "multiprocessing.Queue", out_q: "multiprocessing.Queue") -> None:
+    """Body of :class:`AffordanceProcess`'s child: feed a worker from ``in_q``.
+
+    Notes
+    -----
+    Inputs arriving while the model loads are dropped (they keep coming). ``("held", n)``
+    goes to the parent whenever :attr:`AffordanceWorker.navfn_held` changes, ``None`` on
+    ``in_q`` stops.
+    """
+    worker: AffordanceWorker | None = None
+    stop = threading.Event()
+
+    def feed() -> None:
+        while True:
+            item = in_q.get()
+            if item is None:
+                stop.set()
+                return
+            w = worker
+            if w is not None:
+                getattr(w, item[0])(*item[1:])
+
+    threading.Thread(target=feed, daemon=True).start()
+    try:
+        sinks = {n: _QueueSink(n, out_q) if n in outputs else None
+                 for n in ("heat", "bev", "cost", "cost_heat", "navfn")}
+        worker = AffordanceWorker(ckpt, sinks["heat"], sinks["bev"], sinks["cost"],
+                                  sinks["cost_heat"], sinks["navfn"], navfn_hold_frames=hold)
+        worker.start()
+        out_q.put(("ready",))
+        held = 0
+        while not stop.wait(0.05):
+            if worker.navfn_held != held:
+                held = worker.navfn_held
+                out_q.put(("held", held))
+        worker.stop()
+    except Exception as exc:                                   # reported by the parent
+        out_q.put(("error", f"{type(exc).__name__}: {exc}"))
+
+
+class AffordanceProcess:
+    """:class:`AffordanceWorker` in a child process, with the same input methods.
+
+    The model, BEV and planner then never hold the viewer's GIL (in-process they cost the
+    GUI ~130 ms of waiting per redraw on the Intel Mac), and torch's OpenMP stays out of
+    the viewer process.
+
+    Parameters
+    ----------
+    ckpt : Path
+        AffordGlide checkpoint.
+    outputs : dict[str, StreamMonitor]
+        Which outputs to compute and where they go, keyed by ``"heat"``, ``"bev"``,
+        ``"cost"``, ``"cost_heat"``, ``"navfn"`` (as :class:`AffordanceWorker`'s
+        ``*_out``); the rest are skipped.
+    navfn_hold_frames : int
+        As :class:`AffordanceWorker`; :attr:`navfn_held` mirrors the child's count.
+
+    Notes
+    -----
+    Inputs and outputs are pickled through ``multiprocessing`` queues (``spawn``): about
+    1 MB per color + depth pair and 0.7-4.8 MB per output image, a few ms each. Output
+    latency is measured when the image reaches the parent's monitor, so it includes the
+    hop. The model loads in the child after :meth:`start` (a few seconds); inputs sent
+    before it is ready are dropped there.
+    """
+
+    def __init__(self, ckpt: Path, outputs: dict[str, StreamMonitor],
+                 navfn_hold_frames: int = 0) -> None:
+        import multiprocessing as mp
+        ctx = mp.get_context("spawn")
+        self.outputs = outputs
+        self.navfn_hold_frames = navfn_hold_frames
+        self.navfn_held = 0
+        self.ready = False
+        self.error: str | None = None
+        self._in = ctx.Queue()
+        self._out = ctx.Queue()
+        self._proc = ctx.Process(target=_affordance_main, name="affordance_model",
+                                 args=(ckpt, navfn_hold_frames, list(outputs), self._in,
+                                       self._out), daemon=True)
+        self._stop = threading.Event()
+        self._reader = threading.Thread(target=self._read, daemon=True)
+
+    def start(self) -> None:
+        self._proc.start()
+        self._reader.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._proc.is_alive():
+            self._in.put(None)
+            self._proc.join(timeout=5.0)
+            if self._proc.is_alive():
+                self._proc.terminate()
+        self._reader.join(timeout=2.0)
+        # Frames still buffered for the (now gone) child would make the queues' feeder
+        # threads block interpreter exit; drop them.
+        for q in (self._in, self._out):
+            q.cancel_join_thread()
+            q.close()
+
+    def _read(self) -> None:
+        import queue
+        while not self._stop.is_set():
+            try:
+                item = self._out.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            except (EOFError, OSError):
+                return
+            if item[0] == "img":
+                _, name, img, encoding, stamp = item
+                self.outputs[name].add(img, encoding, stamp)
+            elif item[0] == "held":
+                self.navfn_held = item[1]
+            elif item[0] == "ready":
+                self.ready = True
+            elif item[0] == "error":
+                self.error = item[1]
+                print(f"affordance model process failed: {item[1]}", file=sys.stderr)
+
+    def _send(self, *item: object) -> None:
+        if self.ready and not self._stop.is_set() and self._proc.is_alive():
+            try:
+                self._in.put(item)
+            except (ValueError, OSError):        # closed by stop() meanwhile
+                pass
+
+    def add_color(self, img: np.ndarray, stamp: float) -> None:
+        self._send("add_color", img, stamp)
+
+    def add_depth(self, img: np.ndarray, stamp: float) -> None:
+        self._send("add_depth", img, stamp)
+
+    def set_k(self, k: np.ndarray) -> None:
+        self._send("set_k", k)
+
+    def add_odom(self, stamp: float, pose: np.ndarray) -> None:
+        self._send("add_odom", stamp, pose)
+
+    def set_costmap(self, stamp: float, occupancy: np.ndarray, origin: np.ndarray,
+                    resolution: float) -> None:
+        self._send("set_costmap", stamp, occupancy, origin, resolution)
 
 
 def build_window(monitors: Sequence[StreamMonitor], depth_max: float,
