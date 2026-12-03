@@ -12,6 +12,10 @@ bird's-eye view of that heatmap, projected with the up camera's depth (forward u
 below shows ``/local_costmap/costmap`` (left) and the same costmap after
 :func:`src.model.bev.bev2costmap` (right), its hot cells in cyan, both with the robot
 at the ``/odom`` pose nearest the depth frame (red circle + heading arrow; odom +y up).
+With ``--navfn`` as well, the down color panel (row 1, right) is replaced by the
+navigation field toward those hot cells (:mod:`src.nav.navfn`, as panel 3 of
+``demos/navfn_demo.py``): cost-to-goal, downhill arrows, the lookahead path and desired
+heading (blue) and the ``angular.z`` the planner would send. Nothing is published.
 Each panel updates
 independently whenever its own topic delivers a frame. This
 is the consumer end of the pipeline and the visual check for it: if each panel shows
@@ -30,6 +34,7 @@ Examples
     python -m glide_bridge.ros.viewer --affordance        # heatmap + BEV row, newest best.pt
     python -m glide_bridge.ros.viewer --affordance data/runs/RUN/best.pt
     python -m glide_bridge.ros.viewer --affordance --costmap   # + costmap row (needs /odom)
+    python -m glide_bridge.ros.viewer --streams up_color --affordance --costmap --navfn
     python -m glide_bridge.ros.viewer --record data/videos/window.mp4   # also save video
     python -m glide_bridge.ros.viewer --headless --record out.mp4       # offscreen video
 
@@ -69,9 +74,10 @@ KIND_ROWS: tuple[str, ...] = ("color", "depth", "detections", "affordance", "cos
 PSEUDO_LABELS: dict[str, str] = {"up_heatmap": "forward (up) sittability heatmap",
                                  "up_bev": "bird's-eye view of the heatmap (from up depth)",
                                  "costmap": "local costmap",
-                                 "costmap_heat": "costmap + BEV hot cells (cyan)"}
+                                 "costmap_heat": "costmap + BEV hot cells (cyan)",
+                                 "navfn": "navfn: cost-to-goal + heading"}
 # Pseudo-streams that aren't tied to a camera column: name -> fixed column.
-PSEUDO_COLS: dict[str, int] = {"costmap": 0, "costmap_heat": 1}
+PSEUDO_COLS: dict[str, int] = {"costmap": 0, "costmap_heat": 1, "navfn": 1}
 
 
 def detection_stream(source: CameraStream) -> CameraStream:
@@ -446,6 +452,10 @@ class AffordanceWorker:
         :func:`src.model.bev.bev2costmap` (``rgb8``, from
         :func:`src.nav.costmap_view.costmap_image`), once the worker has a costmap
         (:meth:`set_costmap`) and odometry (:meth:`add_odom`).
+    navfn_out : StreamMonitor, optional
+        If given (with the costmap monitors), receives the navigation field toward the hot
+        cells (:func:`src.nav.costmap_view.navfn_image`): ~70 ms more per update on the
+        desktop.
 
     Notes
     -----
@@ -465,12 +475,14 @@ class AffordanceWorker:
 
     def __init__(self, ckpt: Path, heat_out: StreamMonitor, bev_out: StreamMonitor,
                  cost_out: StreamMonitor | None = None,
-                 cost_heat_out: StreamMonitor | None = None) -> None:
+                 cost_heat_out: StreamMonitor | None = None,
+                 navfn_out: StreamMonitor | None = None) -> None:
         from src.model.infer import HeatmapPredictor
         self.predict = HeatmapPredictor(ckpt)
         self.predict(np.zeros((360, 640, 3), np.uint8))     # warm up before frames arrive
         self.heat_out, self.bev_out = heat_out, bev_out
         self.cost_out, self.cost_heat_out = cost_out, cost_heat_out
+        self.navfn_out = navfn_out
         self._color: tuple[float, np.ndarray] | None = None
         self._depth: deque[tuple[float, np.ndarray]] = deque(maxlen=12)
         self._k: np.ndarray | None = None
@@ -521,7 +533,8 @@ class AffordanceWorker:
     def _run(self) -> None:
         from src.model.bev import CELL, HEAT_PLACEHOLDER_VAL, UpFrame, bev, bev2costmap
         from src.model.infer import overlay, render_bev
-        from src.nav.costmap_view import costmap_image
+        from src.nav.costmap_view import costmap_image, navfn_image
+        from src.nav.navfn import cost_to_goal, gradient, seat_goals, steer, step_costs
         warned = False
         while True:
             with self._cv:
@@ -559,6 +572,13 @@ class AffordanceWorker:
             hot: np.ndarray = altered == HEAT_PLACEHOLDER_VAL             # (H, W) bool
             self.cost_out.add(costmap_image(occ, origin, res, pose), "rgb8", stamp)
             self.cost_heat_out.add(costmap_image(occ, origin, res, pose, hot), "rgb8", stamp)
+            if self.navfn_out is not None:
+                cost = step_costs(altered)
+                D = cost_to_goal(cost, seat_goals(hot, cost, res), res)
+                grad = gradient(D)
+                cmd = steer(D, origin, res, pose, grad=grad)
+                self.navfn_out.add(navfn_image(D, grad, origin, res, pose, cmd, altered),
+                                   "rgb8", stamp)
 
 
 def build_window(monitors: Sequence[StreamMonitor], depth_max: float,
@@ -650,6 +670,9 @@ def parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str
     p.add_argument("--costmap", action="store_true",
                    help="with --affordance: add a row with /local_costmap/costmap (left) "
                         "and it with the BEV's hot cells marked (right); needs /odom")
+    p.add_argument("--navfn", action="store_true",
+                   help="with --costmap: show the navigation field toward the hot cells "
+                        "(src.nav.navfn) in place of the down color panel; publishes nothing")
     return p.parse_known_args(argv)
 
 
@@ -660,6 +683,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("--costmap needs --affordance (it marks the affordance BEV's hot cells)",
               file=sys.stderr)
         return 2
+    if args.navfn and not args.costmap:
+        print("--navfn needs --costmap (it plans on the costmap's hot cells)", file=sys.stderr)
+        return 2
+    if args.navfn and "down_color" in args.streams:
+        print("--navfn: not showing down_color (the navfn panel takes its place)")
+        args.streams = [s for s in args.streams if s != "down_color"]
     if args.headless:
         matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -692,6 +721,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.costmap:
             costmap_row = [StreamMonitor(CameraStream(name, COSTMAP_TOPIC, "costmap"),
                                          args.thumbs) for name in ("costmap", "costmap_heat")]
+            if args.navfn:
+                costmap_row.append(StreamMonitor(CameraStream("navfn", COSTMAP_TOPIC, "color"),
+                                                 args.thumbs))
         worker = AffordanceWorker(ckpt, *affordance, *costmap_row)
         affordance += costmap_row
     elif not args.no_detections:

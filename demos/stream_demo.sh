@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Replay a bag onto the Glide topics and watch them in a matplotlib window:
-#   row 1: forward (up) color | down color
+#   row 1: forward (up) color | navigation field toward the hot cells (src.nav.navfn):
+#          cost-to-goal, downhill arrows, lookahead path + desired heading (blue), and
+#          the angular.z it would send (nothing is published)
 #   row 2: up color + predicted sittability heatmap | its bird's-eye view (from up depth)
 #   row 3: /local_costmap/costmap | the same costmap with the BEV's hot cells (cyan),
 #          both with the robot at the /odom pose (src.model.bev.bev2costmap)
@@ -18,7 +20,8 @@
 # a data/synthetic/<bag> folder) shows more. Bags without them leave the row waiting.
 #
 # Model checkpoint: newest data/runs/*/best.pt; pick one with AFFORDANCE_CKPT=path/best.pt,
-# or AFFORDANCE=0 for the YOLO detection row instead (no heatmap or costmap rows).
+# or AFFORDANCE=0 for the YOLO detection row instead (no heatmap, costmap or navfn panels;
+# row 1 is then up color | down color).
 #
 # Close the window to stop. A timing report is saved to data/plots/stream_timing.png.
 set -euo pipefail
@@ -44,10 +47,15 @@ for ((i = 0; i < ${#args[@]}; i++)); do
 done
 # The viewer shows color only unless --streams says otherwise; the replay still sends
 # its default streams (color + depth) for the BEV.
-VIEWER_ARGS=(--streams up_color down_color)
+# With the affordance rows, the navfn panel takes the down color panel's place.
+if [[ "${AFFORDANCE:-1}" != 0 ]]; then
+    VIEWER_ARGS=(--streams up_color)
+else
+    VIEWER_ARGS=(--streams up_color down_color)
+fi
 ((${#STREAMS[@]})) && VIEWER_ARGS=(--streams "${STREAMS[@]}")
 if [[ "${AFFORDANCE:-1}" != 0 ]]; then
-    VIEWER_ARGS+=(--affordance ${AFFORDANCE_CKPT:+"$AFFORDANCE_CKPT"} --costmap)
+    VIEWER_ARGS+=(--affordance ${AFFORDANCE_CKPT:+"$AFFORDANCE_CKPT"} --costmap --navfn)
 fi
 
 python -m glide_bridge.ros.replay "$BAG" --loop "$@" &
