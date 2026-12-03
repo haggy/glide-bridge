@@ -14,4 +14,6 @@ export RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
 if [ "$RMW_IMPLEMENTATION" = rmw_cyclonedds_cpp ]; then
   export CYCLONEDDS_URI=${CYCLONEDDS_URI:-file:///etc/cyclonedds/localhost_config.xml}
 fi
-exec /usr/bin/python3 "$HERE/glide_link_relay.py" "$@"
+# Slightly higher CPU priority than Glidance's nodes (load is ~16-26 in nav mode, which
+# starved the relay's callbacks); RELAY_NICE=0 to disable.
+exec nice -n "${RELAY_NICE:--5}" /usr/bin/python3 "$HERE/glide_link_relay.py" "$@"

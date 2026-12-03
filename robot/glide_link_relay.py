@@ -36,7 +36,9 @@ callback group per topic: topics run in parallel, so small messages (/odom, /tf)
 never wait behind an image, while each topic's messages stay in order. Images and
 costmaps (when sent as PNG) are only stored in the callback; each such topic has an
 encoder thread that encodes the newest stored message, so a slow encode skips frames
-of that topic only. On the robot (load ~16) the single-threaded version received
+of that topic only. Those topics are subscribed raw (serialized bytes) and only the
+message the encoder takes is deserialized: building a ~700 KB Python Image for every
+frame, including the skipped ones, was a large share of the relay's CPU. On the robot (load ~16) the single-threaded version received
 /odom and /tf at ~3 Hz instead of 30 and ~77 Hz (2026-12-03).
 
 Usage on the robot: run via run_relay.sh, which sets the same DDS environment
@@ -62,6 +64,7 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.serialization import deserialize_message
 from rosidl_runtime_py.convert import message_to_ordereddict
 from rosidl_runtime_py.utilities import get_message
 
@@ -409,7 +412,8 @@ class Relay(Node):
         # Worker-encoded topics: newest (msg, recv time, seq, targets) per topic, an event
         # per topic to wake its encoder thread, and how many stored frames were replaced
         # before being encoded (skipped).
-        self.latest: dict[str, tuple[Any, float, int, list]] = {}
+        self.latest: dict[str, tuple[Any, float, int, list]] = {}   # msg is raw bytes here
+        self.classes: dict[str, Any] = {}                             # topic -> message class
         self.events: dict[str, threading.Event] = {}
         self.skipped: dict[str, int] = {}
         self.running = True
@@ -458,6 +462,7 @@ class Relay(Node):
             return
         with self.lock:
             self.types[topic] = type_name
+            self.classes[topic] = cls
             self.seq.setdefault(topic, 0)
             start_worker = type_name in WORKER_TYPES and topic not in self.events
             if start_worker:
@@ -469,7 +474,9 @@ class Relay(Node):
         sub = self.create_subscription(cls, topic, lambda m, t=topic: self._on_msg(t, m),
                                        self._qos_for(topic, type_name),
                                        # own group: parallel to other topics, in order
-                                       callback_group=MutuallyExclusiveCallbackGroup())
+                                       callback_group=MutuallyExclusiveCallbackGroup(),
+                                       # worker topics: serialized bytes, see _encoder
+                                       raw=type_name in WORKER_TYPES)
         with self.lock:
             self.ros_subs[topic] = sub
         self.get_logger().info(f"subscribed {topic} [{type_name}]")
@@ -523,8 +530,17 @@ class Relay(Node):
             ev.clear()
             with self.lock:
                 item = self.latest.pop(topic, None)
-            if item is not None:
-                self._deliver(topic, *item)
+            if item is None:
+                continue
+            raw, now, seq, targets = item
+            try:
+                msg = deserialize_message(raw, self.classes[topic])
+            except Exception as exc:
+                if self.errors.get(topic) != str(exc):
+                    self.errors[topic] = str(exc)
+                    self.get_logger().warning(f"{topic}: cannot deserialize: {exc}")
+                continue
+            self._deliver(topic, msg, now, seq, targets)
 
     def _deliver(self, topic: str, msg: Any, now: float, seq: int,
                  targets: list[tuple["Client", dict]]) -> None:
@@ -666,13 +682,20 @@ def main() -> None:
     executor = MultiThreadedExecutor(num_threads=max(1, args.threads))
     executor.add_node(relay)
     try:
-        executor.spin()
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    except Exception as exc:              # rclpy's SIGINT handler shut the context down
-        if rclpy.ok():                    # under a waiting executor: normal on stop
-            raise
-        print(f"glide_link relay stopping ({type(exc).__name__})", flush=True)
+        while rclpy.ok():
+            try:
+                executor.spin_once(timeout_sec=0.5)
+            except (KeyboardInterrupt, ExternalShutdownException):
+                break
+            except Exception as exc:
+                if not rclpy.ok():        # rclpy's SIGINT handler shut the context down
+                    print(f"glide_link relay stopping ({type(exc).__name__})", flush=True)
+                    break
+                # A client disconnect destroys unwanted subscriptions from its own thread;
+                # an executor thread may be taking from one at that moment. Harmless.
+                if type(exc).__name__ == "InvalidHandle":
+                    continue
+                raise
     finally:
         relay.running = False
         executor.shutdown(timeout_sec=1.0)
