@@ -155,6 +155,10 @@ Details: README "Keyboard steering test" / "Differential steering", and the docs
   `teleop_twist.py`, `diff_drive.py`) use Python 3.11 with rclpy, numpy and the stdlib
   only, deployed with `./glide_robot.sh deploy`. A laptop -> robot path (goal or Twist)
   would need adding to the relay.
+- Unknown costmap cells (-1) are treated as **free** for now (`UNKNOWN_COST = 1` in
+  `src/nav/navfn.py`; `step_costs(unknown=...)` / `navfn_demo.py --unknown` to change):
+  the Glide costmap leaves most cells unknown and that hasn't been debugged yet. Don't
+  "fix" it by blocking or penalising unknown space without asking.
 - Frames: the README says the costmap's `global_frame` is `map`; the bags' costmap
   messages say `odom`. Check before a planner combines costmap cells with `/odom` poses.
 
