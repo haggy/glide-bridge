@@ -31,6 +31,14 @@ Only the newest message per topic is kept for each client, so a slow Wi-Fi
 link drops old frames instead of building a backlog. "seq" counts messages the
 relay received on that topic, so gaps show where frames were dropped.
 
+Threading: ROS callbacks run on a MultiThreadedExecutor with one mutually exclusive
+callback group per topic: topics run in parallel, so small messages (/odom, /tf)
+never wait behind an image, while each topic's messages stay in order. Images and
+costmaps (when sent as PNG) are only stored in the callback; each such topic has an
+encoder thread that encodes the newest stored message, so a slow encode skips frames
+of that topic only. On the robot (load ~16) the single-threaded version received
+/odom and /tf at ~3 Hz instead of 30 and ~77 Hz (2026-12-03).
+
 Usage on the robot: run via run_relay.sh, which sets the same DDS environment
 as glide_launch.service.
 """
@@ -50,6 +58,8 @@ from typing import Any
 import cv2
 import numpy as np
 import rclpy
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rosidl_runtime_py.convert import message_to_ordereddict
@@ -61,6 +71,8 @@ MAX_HEADER = 1 << 20
 COLOR_ENCODINGS = {"rgb8": 3, "bgr8": 3, "rgba8": 4, "bgra8": 4}
 # Message types that are too large to send as JSON unless asked for explicitly.
 HEAVY_TYPES = {"sensor_msgs/msg/PointCloud2", "sensor_msgs/msg/LaserScan"}
+# Types encoded on a per-topic worker thread instead of in the ROS callback.
+WORKER_TYPES = {"sensor_msgs/msg/Image", "nav_msgs/msg/OccupancyGrid"}
 
 # Best effort + volatile is compatible with every publisher QoS.
 SUB_QOS = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=2,
@@ -127,7 +139,9 @@ def _image_array(msg: Any) -> np.ndarray:
     if msg.is_bigendian:
         dtype = dtype.newbyteorder(">")
     h, w = msg.height, msg.width
-    row: np.ndarray = np.frombuffer(bytes(msg.data), np.uint8).reshape(h, msg.step)  # (H, step) bytes
+    # msg.data is an array.array (rclpy) or bytes: both expose the buffer protocol, so no
+    # copy here; the slice below is copied once.
+    row: np.ndarray = np.frombuffer(msg.data, np.uint8).reshape(h, msg.step)  # (H, step) bytes
     row = row[:, : w * ch * dtype.itemsize]
     arr: np.ndarray = row.copy().view(dtype).reshape((h, w, ch) if ch > 1 else (h, w))
     return arr.astype(dtype.newbyteorder("="), copy=False)
@@ -387,10 +401,18 @@ class Relay(Node):
         self.lock = threading.Lock()
         self.peers: list[Client] = []
         self.ros_subs: dict[str, Any] = {}  # topic -> rclpy subscription
+        self.subscribing: set[str] = set()  # topics being subscribed right now (race guard)
         self.types: dict[str, str] = {}
         self.seq: dict[str, int] = {}
         self.wanted: set[str] = set()
         self.errors: dict[str, str] = {}
+        # Worker-encoded topics: newest (msg, recv time, seq, targets) per topic, an event
+        # per topic to wake its encoder thread, and how many stored frames were replaced
+        # before being encoded (skipped).
+        self.latest: dict[str, tuple[Any, float, int, list]] = {}
+        self.events: dict[str, threading.Event] = {}
+        self.skipped: dict[str, int] = {}
+        self.running = True
         self.create_timer(1.0, self._resolve_pending)
         self.create_timer(args.stats_every, self._log_stats) if args.stats_every > 0 else None
         self._last_stats: tuple[float, int] = (time.time(), 0)
@@ -412,6 +434,20 @@ class Relay(Node):
                 self._subscribe_ros(topic, table[topic])
 
     def _subscribe_ros(self, topic: str, type_name: str) -> None:
+        """Subscribe to ``topic`` once. Called from the resolve timer and from client
+        reader threads, which run concurrently: reserve the topic under the lock first,
+        or both create a subscription and every message is counted and sent twice."""
+        with self.lock:
+            if topic in self.ros_subs or topic in self.subscribing:
+                return
+            self.subscribing.add(topic)
+        try:
+            self._create_ros_sub(topic, type_name)
+        finally:
+            with self.lock:
+                self.subscribing.discard(topic)
+
+    def _create_ros_sub(self, topic: str, type_name: str) -> None:
         try:
             cls = get_message(type_name)
         except Exception as exc:  # message package not on this machine
@@ -420,12 +456,22 @@ class Relay(Node):
             with self.lock:
                 self.wanted.discard(topic)
             return
-        sub = self.create_subscription(cls, topic, lambda m, t=topic: self._on_msg(t, m),
-                                       self._qos_for(topic, type_name))
         with self.lock:
-            self.ros_subs[topic] = sub
             self.types[topic] = type_name
             self.seq.setdefault(topic, 0)
+            start_worker = type_name in WORKER_TYPES and topic not in self.events
+            if start_worker:
+                self.events[topic] = threading.Event()
+                self.skipped.setdefault(topic, 0)
+        if start_worker:
+            threading.Thread(target=self._encoder, args=(topic,), daemon=True,
+                             name=f"encode{topic}").start()
+        sub = self.create_subscription(cls, topic, lambda m, t=topic: self._on_msg(t, m),
+                                       self._qos_for(topic, type_name),
+                                       # own group: parallel to other topics, in order
+                                       callback_group=MutuallyExclusiveCallbackGroup())
+        with self.lock:
+            self.ros_subs[topic] = sub
         self.get_logger().info(f"subscribed {topic} [{type_name}]")
         self._broadcast_status(topic, "subscribed", type=type_name)
 
@@ -447,8 +493,9 @@ class Relay(Node):
                           durability=DurabilityPolicy.TRANSIENT_LOCAL if latched else DurabilityPolicy.VOLATILE)
 
     def _on_msg(self, topic: str, msg: Any) -> None:
-        """ROS callback: encode once per (lossless, grid_png) setting and offer to each
-        client."""
+        """ROS callback: count the message, find the clients that want it now, then
+        either hand it to the topic's encoder thread (images, grids) or encode and
+        offer it right here (small messages)."""
         now = time.time()
         with self.lock:
             self.seq[topic] += 1
@@ -457,6 +504,31 @@ class Relay(Node):
         targets = [(c, s) for c, s in targets if s is not None]
         if not targets:
             return
+        ev = self.events.get(topic)
+        if ev is not None:
+            with self.lock:
+                if topic in self.latest:
+                    self.skipped[topic] += 1          # previous one never got encoded
+                self.latest[topic] = (msg, now, seq, targets)
+            ev.set()
+            return
+        self._deliver(topic, msg, now, seq, targets)
+
+    def _encoder(self, topic: str) -> None:
+        """Thread body for one worker-encoded topic: encode the newest stored message."""
+        ev = self.events[topic]
+        while self.running:
+            if not ev.wait(0.5):
+                continue
+            ev.clear()
+            with self.lock:
+                item = self.latest.pop(topic, None)
+            if item is not None:
+                self._deliver(topic, *item)
+
+    def _deliver(self, topic: str, msg: Any, now: float, seq: int,
+                 targets: list[tuple["Client", dict]]) -> None:
+        """Encode once per (lossless, grid_png) setting and offer to each client."""
         type_name = self.types[topic]
         encoded: dict[tuple[bool, bool], tuple[bytes, bool]] = {}   # key -> (frame, keep_all)
         for client, sub in targets:
@@ -555,8 +627,11 @@ class Relay(Node):
         t0, s0 = self._last_stats
         now = time.time()
         if n:
+            with self.lock:
+                skipped = {t: k for t, k in self.skipped.items() if k}
             self.get_logger().info(f"{n} client(s), {(sent - s0) / (now - t0) / 1e6:.2f} MB/s, "
-                                   f"{len(self.ros_subs)} topic(s)")
+                                   f"{len(self.ros_subs)} topic(s)"
+                                   + (f", encoder skipped (total): {skipped}" if skipped else ""))
         self._last_stats = (now, sent)
 
 
@@ -580,16 +655,27 @@ def main() -> None:
     p.add_argument("--jpeg-quality", type=int, default=90)
     p.add_argument("--stats-every", type=float, default=10.0,
                    help="seconds between throughput log lines (0 = off)")
+    p.add_argument("--threads", type=int, default=4,
+                   help="ROS callback threads (default 4); images are encoded on their own "
+                        "per-topic threads besides these")
     args = p.parse_args()
 
     rclpy.init()
     relay = Relay(args)
     threading.Thread(target=serve, args=(relay, args.host, args.port), daemon=True).start()
+    executor = MultiThreadedExecutor(num_threads=max(1, args.threads))
+    executor.add_node(relay)
     try:
-        rclpy.spin(relay)
-    except KeyboardInterrupt:
+        executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except Exception as exc:              # rclpy's SIGINT handler shut the context down
+        if rclpy.ok():                    # under a waiting executor: normal on stop
+            raise
+        print(f"glide_link relay stopping ({type(exc).__name__})", flush=True)
     finally:
+        relay.running = False
+        executor.shutdown(timeout_sec=1.0)
         relay.destroy_node()
         rclpy.try_shutdown() if hasattr(rclpy, "try_shutdown") else rclpy.shutdown()
 
