@@ -50,6 +50,15 @@ Per topic, over the last :data:`WINDOW_S` seconds:
   real robot this includes the robot-laptop clock offset.
 - ``dropped``: ``seq`` gaps on uncapped topics (the relay keeps only the newest image per
   client, so gaps mean the link or this node fell behind).
+- ``min_link_ms``: smallest ``t_here - t_relay_recv`` in the window.
+
+And for the whole link, ``clock_offset_s``: an estimate of laptop clock minus robot clock,
+the smallest ``t_here - t_relay_recv`` over all topics in the last
+:data:`OFFSET_WINDOW_S` s. The fastest message's trip (relay queue + network + decode) is
+a few ms on loopback and ~10-50 ms on Wi-Fi, so this is the offset plus that minimum
+delay: subtracting it from a latency measured against robot stamps gives the latency
+above the link's best case, close enough when the clocks are hours or days apart (the
+robot's clock isn't NTP-synced). ``null`` until something arrives.
 
 The link reconnects every 2 s if the relay goes away.
 """
@@ -93,6 +102,7 @@ DEFAULT_TOPICS: tuple[str, ...] = (
     "/odom", "/local_costmap/costmap", "/tf", "/tf_static")
 WINDOW_S: float = 5.0          # rate/latency window, s
 RECONNECT_S: float = 2.0
+OFFSET_WINDOW_S: float = 30.0  # clock offset estimate window, s
 
 
 def to_time(stamp_s: float | None) -> Time:
@@ -224,7 +234,7 @@ class TopicStats:
                                    "dropped": self.dropped, "errors": self.errors,
                                    "last_error": self.last_error, "max_rate": self.max_rate,
                                    "age_s": now - self._hist[-1][0] if self._hist else None}
-        out.update(robot_hz=0.0, link_hz=0.0, kb_s=0.0, link_ms=None)
+        out.update(robot_hz=0.0, link_hz=0.0, kb_s=0.0, link_ms=None, min_link_ms=None)
         if len(h) >= 2:
             dt_here, dt_relay = h[-1][0] - h[0][0], h[-1][1] - h[0][1]
             if dt_here > 0:
@@ -234,6 +244,7 @@ class TopicStats:
             out["kb_s"] = sum(e[3] for e in h[1:]) / max(dt_here, 1e-9) / 1e3
         if h:
             out["link_ms"] = 1e3 * statistics.median(e[0] - e[1] for e in h)
+            out["min_link_ms"] = 1e3 * min(e[0] - e[1] for e in h)
         return out
 
 
@@ -260,6 +271,7 @@ class LiveSource(Node):
         self._bytes_prev: tuple[float, int] = (time.time(), 0)
         self._mb_s = 0.0
         self._last_log = 0.0
+        self._min_delays: deque[tuple[float, float]] = deque()   # (t, min link delay s)
         self._stop = threading.Event()
         self.create_timer(1.0, self._publish_stats)
         threading.Thread(target=self._link_loop, daemon=True).start()
@@ -324,11 +336,18 @@ class LiveSource(Node):
         if total >= b0 and now > t0:
             self._mb_s = (total - b0) / (now - t0) / 1e6
         self._bytes_prev = (now, total)
+        topics = {t: s.summary(now) for t, s in self.stats.items()}
+        mins = [v["min_link_ms"] for v in topics.values() if v["min_link_ms"] is not None]
+        if mins:
+            self._min_delays.append((now, min(mins) / 1e3))
+        while self._min_delays and now - self._min_delays[0][0] > OFFSET_WINDOW_S:
+            self._min_delays.popleft()
+        offset = min(d for _, d in self._min_delays) if self._min_delays else None
         doc = {"host": f"{self.host}:{self.port}",
                "relay_host": link.hello.get("host", "") if link is not None else "",
                "status": self.status, "t": now, "mb_s": self._mb_s,
                "connected_s": now - self.connected_since if self.connected_since else None,
-               "topics": {t: s.summary(now) for t, s in self.stats.items()}}
+               "clock_offset_s": offset, "topics": topics}
         self.stats_pub.publish(String(data=json.dumps(doc)))
         if now - self._last_log >= 10.0:
             self._last_log = now

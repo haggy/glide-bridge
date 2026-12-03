@@ -110,27 +110,44 @@ class VideoRecorder:
         (``mp4v``); ``.avi`` uses Motion JPEG.
     fps : float
         Video frame rate, frames/s.
+    scale : float
+        Video size relative to the canvas (0.5 = half width and height). A HiDPI canvas
+        is 2x its on-screen size, and H.264 encoding costs ~110 ms per 2800 x 2200 frame
+        vs ~35 ms at half size.
 
     Notes
     -----
-    Recording starts at the first :meth:`grab`. Each grab writes as many copies of the
-    current canvas as are due, ``n_due = floor((t - t0) * fps) - n_written``, so video
-    time tracks wall time even when the GUI timer runs late. Frames keep the size of the
-    first grab (later ones are resized; H.264 needs even sizes, so it is rounded down).
+    Recording starts at the first :meth:`grab`. Each grab copies the canvas (on the
+    calling, GUI thread: ~10 ms) and hands it to an encoder thread, which writes it as
+    many times as are due, ``n_due = floor((t - t0) * fps) + 1 - n_written``, so video
+    time tracks wall time even when redraws are slow or late. Resizing, colour conversion
+    and encoding happen on that thread (OpenCV releases the GIL), so they never hold up
+    the GUI. If the encoder falls behind, older pending canvases are replaced by newer
+    ones. Frames keep the size of the first grab (later ones are resized; H.264 needs
+    even sizes, so it is rounded down).
 
     :meth:`pause` stops writing; :meth:`resume` moves ``t0`` forward by the time spent
     paused, so the video continues right after its last frame (no gap, no repeated
     frames for the pause).
     """
 
-    def __init__(self, path: Path, fps: float) -> None:
+    def __init__(self, path: Path, fps: float, scale: float = 1.0) -> None:
         self.path = path
         self.fps = fps
-        self._writer = None                       # cv2.VideoWriter, opened on first grab
-        self._size: tuple[int, int] = (0, 0)      # (W, H) px
-        self._t0 = 0.0
+        self.scale = scale
+        self.codec = ""
+        self._writer = None                       # cv2.VideoWriter, opened on first frame
+        self._size: tuple[int, int] = (0, 0)      # (W, H) px of the video
+        self._t0: float | None = None             # wall time of the first grab, s
         self._paused_at: float | None = None      # wall time of pause(), s
         self.n_written = 0
+        self.error: str | None = None
+        # newest pending (frame count due, (H, W, 4) uint8 RGBA canvas copy)
+        self._pending: tuple[int, np.ndarray] | None = None
+        self._cv = threading.Condition()
+        self._closing = False
+        self._thread = threading.Thread(target=self._encode_loop, daemon=True)
+        self._thread.start()
 
     def _open(self, size: tuple[int, int]) -> None:
         import cv2
@@ -139,16 +156,14 @@ class VideoRecorder:
         level = cv2.getLogLevel()
         cv2.setLogLevel(0)  # silent: a failed try logs an error
         try:
-            writers = [cv2.VideoWriter(str(self.path), cv2.VideoWriter_fourcc(*c), self.fps, size)
-                       for c in codecs[:1]]
+            for codec in codecs:
+                w = cv2.VideoWriter(str(self.path), cv2.VideoWriter_fourcc(*codec), self.fps,
+                                    size)
+                if w.isOpened():
+                    self._writer, self._size, self.codec = w, size, codec
+                    return
         finally:
             cv2.setLogLevel(level)
-        for codec in codecs:
-            w = (writers.pop() if writers else
-                 cv2.VideoWriter(str(self.path), cv2.VideoWriter_fourcc(*codec), self.fps, size))
-            if w.isOpened():
-                self._writer, self._size, self.codec = w, size, codec
-                return
         raise RuntimeError(f"OpenCV can't write {self.path} (tried {', '.join(codecs)})")
 
     @property
@@ -168,30 +183,56 @@ class VideoRecorder:
     def resume(self) -> None:
         """Continue writing right after the last frame written before :meth:`pause`."""
         if self._paused_at is not None:
-            if self._writer is not None:
+            if self._t0 is not None:
                 self._t0 += time.time() - self._paused_at
             self._paused_at = None
 
     def grab(self, fig: "matplotlib.figure.Figure") -> None:
-        """Append the figure's last drawn canvas, repeated as wall time requires."""
-        import cv2
-        if self._paused_at is not None:
+        """Queue the figure's last drawn canvas, to be repeated as wall time requires."""
+        if self._paused_at is not None or self._closing:
             return
-        rgba: np.ndarray = np.asarray(fig.canvas.buffer_rgba())   # (H, W, 4) uint8
-        if self._writer is None:
-            h, w = rgba.shape[:2]
-            self._open((w - w % 2, h - h % 2))
-            self._t0 = time.time()
-        bgr: np.ndarray = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
-        if bgr.shape[1::-1] != self._size:
-            bgr = cv2.resize(bgr, self._size, interpolation=cv2.INTER_AREA)
-        n_due = int((time.time() - self._t0) * self.fps) + 1 - self.n_written
-        for _ in range(max(n_due, 0)):
-            self._writer.write(bgr)
-        self.n_written += max(n_due, 0)
+        now = time.time()
+        if self._t0 is None:
+            self._t0 = now
+        due = int((now - self._t0) * self.fps) + 1                 # total frames by now
+        rgba: np.ndarray = np.array(fig.canvas.buffer_rgba())      # (H, W, 4) uint8 copy
+        with self._cv:
+            self._pending = (due, rgba)
+            self._cv.notify()
+
+    def _encode_loop(self) -> None:
+        import cv2
+        while True:
+            with self._cv:
+                while self._pending is None and not self._closing:
+                    self._cv.wait()
+                if self._pending is None:
+                    return
+                due, rgba = self._pending
+                self._pending = None
+            if self.error is not None:
+                continue
+            try:
+                if self._writer is None:
+                    h, w = rgba.shape[:2]
+                    w, h = int(w * self.scale), int(h * self.scale)
+                    self._open((w - w % 2, h - h % 2))
+                bgr: np.ndarray = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)   # (H, W, 3) uint8
+                if bgr.shape[1::-1] != self._size:
+                    bgr = cv2.resize(bgr, self._size, interpolation=cv2.INTER_AREA)
+                for _ in range(max(due - self.n_written, 0)):
+                    self._writer.write(bgr)
+                    self.n_written += 1
+            except Exception as exc:                    # report once, keep the GUI alive
+                self.error = f"{type(exc).__name__}: {exc}"
+                print(f"video {self.path}: {self.error}", file=sys.stderr)
 
     def close(self) -> None:
-        """Finish the file and print what was written."""
+        """Encode what is pending, finish the file and print what was written."""
+        with self._cv:
+            self._closing = True
+            self._cv.notify()
+        self._thread.join()
         if self._writer is None:
             print(f"no video written to {self.path} (nothing was drawn)")
             return
