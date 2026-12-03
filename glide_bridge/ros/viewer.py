@@ -456,6 +456,12 @@ class AffordanceWorker:
         If given (with the costmap monitors), receives the navigation field toward the hot
         cells (:func:`src.nav.costmap_view.navfn_image`): ~70 ms more per update on the
         desktop.
+    navfn_hold_frames : int
+        When the hot cells disappear after a field with a goal was shown, keep that field
+        (publish nothing to ``navfn_out``) for up to this many planner updates before
+        publishing the black "no goal in view" image. A goal reappearing during the hold
+        replaces the field directly. 0 (default) = publish every update as computed.
+        :attr:`navfn_held` counts the updates held so far (0 when not holding).
 
     Notes
     -----
@@ -476,13 +482,16 @@ class AffordanceWorker:
     def __init__(self, ckpt: Path, heat_out: StreamMonitor, bev_out: StreamMonitor,
                  cost_out: StreamMonitor | None = None,
                  cost_heat_out: StreamMonitor | None = None,
-                 navfn_out: StreamMonitor | None = None) -> None:
+                 navfn_out: StreamMonitor | None = None, navfn_hold_frames: int = 0) -> None:
         from src.model.infer import HeatmapPredictor
         self.predict = HeatmapPredictor(ckpt)
         self.predict(np.zeros((360, 640, 3), np.uint8))     # warm up before frames arrive
         self.heat_out, self.bev_out = heat_out, bev_out
         self.cost_out, self.cost_heat_out = cost_out, cost_heat_out
         self.navfn_out = navfn_out
+        self.navfn_hold_frames = navfn_hold_frames
+        self.navfn_held = 0                  # no-goal updates skipped since the last goal
+        self._navfn_showing_goal = False     # last published field had a goal
         self._color: tuple[float, np.ndarray] | None = None
         self._depth: deque[tuple[float, np.ndarray]] = deque(maxlen=12)
         self._k: np.ndarray | None = None
@@ -576,9 +585,16 @@ class AffordanceWorker:
                 cost = step_costs(altered)
                 D = cost_to_goal(cost, seat_goals(hot, cost, res), res)
                 grad = gradient(D)
+                has_goal = bool(np.isfinite(D).any())
+                if (not has_goal and self._navfn_showing_goal
+                        and self.navfn_held < self.navfn_hold_frames):
+                    self.navfn_held += 1         # keep the last field on screen
+                    continue
                 cmd = steer(D, origin, res, pose, grad=grad)
                 self.navfn_out.add(navfn_image(D, grad, origin, res, pose, cmd, altered),
                                    "rgb8", stamp)
+                self._navfn_showing_goal = has_goal
+                self.navfn_held = 0              # after add: the title tracks the image
 
 
 def build_window(monitors: Sequence[StreamMonitor], depth_max: float,

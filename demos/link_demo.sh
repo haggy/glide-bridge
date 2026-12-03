@@ -17,6 +17,8 @@
 #   LIVE_ARGS="--max-rate /camera_up/depth/image_raw=3" ./demos/link_demo.sh   # live_source options
 #   VIEWER_ARGS="--headless --duration 30 --snapshot data/plots/link_demo.png" ./demos/link_demo.sh
 #   NAVFN=0 ./demos/link_demo.sh               # without the model/planner row (figure 1 row 1)
+#   VIEWER_ARGS="--max-planner-reset-delay-frames 10" ./demos/link_demo.sh   # planner hold
+#                                              # after the goal is lost (default 20 updates)
 #   AFFORDANCE_CKPT=data/runs/<run>/best.pt ./demos/link_demo.sh   # model for that row
 #                                              # (default: newest data/runs/*/best.pt)
 #

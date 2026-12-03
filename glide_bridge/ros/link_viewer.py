@@ -24,6 +24,10 @@ intrinsics, tf and link details).
 exactly as ``demos/stream_demo.sh`` does on a bag replay
 (:class:`glide_bridge.ros.viewer.AffordanceWorker`). Its panels are stamped with the
 color frame they came from, so their latency is capture -> link -> model -> planner.
+When the goal (the hot cells) is lost, the planner panel keeps its last field for up to
+``--max-planner-reset-delay-frames`` planner updates (default 20, ~5 s at 3-5 Hz; its
+title shows ``goal lost: holding k/N``) before going black; a goal found during the hold
+replaces the field in place.
 
 Rate table columns, per topic:
 
@@ -271,7 +275,7 @@ def render_table(st: LinkState, now: float) -> str:
     return "\n".join(rows)
 
 
-def build_windows(st: LinkState, nav: Sequence[Any] = ()
+def build_windows(st: LinkState, nav: Sequence[Any] = (), worker: Any = None
                   ) -> tuple[list["matplotlib.figure.Figure"], list[Callable[[int], list]]]:
     """The two figures and their refresh functions (for ``FuncAnimation``).
 
@@ -280,6 +284,9 @@ def build_windows(st: LinkState, nav: Sequence[Any] = ()
     st : LinkState
     nav : sequence of glide_bridge.ros.viewer.StreamMonitor
         Empty, or the (navfn, heatmap overlay) monitors from ``--navfn``.
+    worker : glide_bridge.ros.viewer.AffordanceWorker, optional
+        Its ``navfn_held`` count is shown in the planner title while a lost goal's field
+        is held (``--max-planner-reset-delay-frames``).
 
     Returns
     -------
@@ -307,7 +314,7 @@ def build_windows(st: LinkState, nav: Sequence[Any] = ()
     ax_rgb.set_title(f"{COLOR}: waiting ...", fontsize=10)
     ax_cm.set_title(f"{COSTMAP}: waiting ...", fontsize=10)
     shown = {"rgb": -1, "cm": -1}
-    nav_panels: list[tuple[Any, Any, Any, str, list[int]]] = []   # (monitor, ax, im, label, [shown])
+    nav_panels: list[tuple[Any, Any, Any, str, list[int]]] = []   # (monitor, ax, im, label, [shown, held])
     if nav:
         navfn_m, heat_m = nav
         for col, m, label in ((0, heat_m, "color + sittability heatmap (planner input)"),
@@ -316,7 +323,7 @@ def build_windows(st: LinkState, nav: Sequence[Any] = ()
             ax.set_xticks([]); ax.set_yticks([])
             ax.set_title(f"{label}: waiting for color, depth, camera_info, odom, costmap ...",
                          fontsize=10)
-            nav_panels.append((m, ax, ax.imshow(np.zeros((2, 2, 3), np.uint8)), label, [-1]))
+            nav_panels.append((m, ax, ax.imshow(np.zeros((2, 2, 3), np.uint8)), label, [-1, 0]))
 
     # --- figure 2: statistics
     fig_s = plt.figure(figsize=(15, 3.0), layout="constrained")
@@ -358,14 +365,18 @@ def build_windows(st: LinkState, nav: Sequence[Any] = ()
             set_image(ax_cm, im_cm, costmap_image(occ, origin, res, pose))
             hz, _ = st.meters[COSTMAP].summary(now)
             ax_cm.set_title(f"{COSTMAP} ({frame})  #{n}  {hz:.1f} Hz", fontsize=10)
-        for m, ax, im, label, last in nav_panels:
+        for i, (m, ax, im, label, last) in enumerate(nav_panels):
             item = m.latest()
-            if item is None or item[0] == last[0]:
+            held = worker.navfn_held if worker is not None and i == 1 else 0
+            if item is None or (item[0] == last[0] and held == last[1]):
                 continue
-            last[0] = item[0]
-            set_image(ax, im, item[1])
+            if item[0] != last[0]:
+                set_image(ax, im, item[1])
+            last[:] = [item[0], held]
+            hold = (f"  [goal lost: holding {held}/{worker.navfn_hold_frames}]"
+                    if held else "")
             ax.set_title(f"{label}  #{item[0]}  {m.fps():.1f} Hz  "
-                         f"latency {m.last_latency() * 1e3:.0f} ms", fontsize=10)
+                         f"latency {m.last_latency() * 1e3:.0f} ms{hold}", fontsize=10)
         return []
 
     def update_stats(_: int) -> list:
@@ -388,6 +399,10 @@ def parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str
                    help="add a row with the planner (src.nav.navfn) on the affordance model's "
                         "hot cells, and the heatmap; CKPT defaults to the newest "
                         "data/runs/*/best.pt. Publishes nothing")
+    p.add_argument("--max-planner-reset-delay-frames", type=int, default=20, metavar="N",
+                   help="with --navfn: when the goal is lost, keep showing the last planner "
+                        "field for up to N planner updates (~3-5 Hz) before clearing it; "
+                        "0 clears immediately (default: %(default)s)")
     return p.parse_known_args(argv)
 
 
@@ -423,7 +438,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             StreamMonitor(CameraStream(name, topic, "color"))
             for name, topic in (("up_heatmap", COLOR), ("up_bev", DEPTH), ("costmap", COSTMAP),
                                 ("costmap_heat", COSTMAP), ("navfn", COSTMAP)))
-        worker = AffordanceWorker(ckpt, heat, bev_m, cost, cost_heat, navfn)
+        worker = AffordanceWorker(ckpt, heat, bev_m, cost, cost_heat, navfn,
+                                  navfn_hold_frames=args.max_planner_reset_delay_frames)
         nav = [navfn, heat]
     rclpy.init(args=["link_viewer", *ros_args])
     node = Node("glide_link_viewer")
@@ -509,7 +525,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     spin_thread.start()
     if worker is not None:
         worker.start()
-    figs, updates = build_windows(st, nav)
+    figs, updates = build_windows(st, nav, worker)
     t0 = time.time()
     try:
         if args.headless:
