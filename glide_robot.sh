@@ -26,6 +26,9 @@
 #                                     (default ./data/bags)
 #   ./glide_robot.sh pull-bag NAME [DEST]
 #                                     copy one bag by name, e.g. rosbag2_alpha_033_2026-11-25_22-59-16
+#   ./glide_robot.sh teleop [OPTS]    keyboard -> Twist on /cmd_vel (robot/teleop_twist.py):
+#                                     Up release brake, Down brake, Left/Right steer, q quit.
+#                                     Kickstand first. OPTS: --help lists them (e.g. --v-max)
 #   ./glide_robot.sh ssh              interactive shell on the robot
 #
 # Run deploy again after changing anything in robot/.
@@ -120,7 +123,7 @@ case "$cmd" in
   deploy)
     R "mkdir -p $DEST_DIR"
     scp "${SSH_OPTS[@]}" -q "$HERE/robot/glide_link_relay.py" "$HERE/robot/run_relay.sh" \
-        "$HERE/robot/make_nav_config.py" "root@$HOST:$DEST_DIR/"
+        "$HERE/robot/make_nav_config.py" "$HERE/robot/teleop_twist.py" "root@$HOST:$DEST_DIR/"
     R "chmod +x $DEST_DIR/*.sh $DEST_DIR/*.py && ls -l $DEST_DIR"
     ;;
   start)
@@ -233,9 +236,18 @@ case "$cmd" in
     R "tar -C /data -cf - $b" | tar -C "$dest" -xf -
     du -sh "$dest/$b"
     ;;
+  teleop)
+    # -t: the script reads arrow keys, so it needs a terminal on the robot side. Args are
+    # passed through quoted for the remote shell.
+    master
+    args=""; for a in "$@"; do args+=" $(printf '%q' "$a")"; done
+    ssh -t "${SSH_OPTS[@]}" "root@$HOST" "$ROSENV
+      [ -f $DEST_DIR/teleop_twist.py ] || { echo 'not deployed: run ./glide_robot.sh deploy'; exit 1; }
+      exec python3 $DEST_DIR/teleop_twist.py$args"
+    ;;
   ssh)
     ssh "${SSH_OPTS[@]}" "root@$HOST"
     ;;
   *)
-    sed -n '2,35p' "$0"; exit 2 ;;
+    sed -n '2,38p' "$0"; exit 2 ;;
 esac

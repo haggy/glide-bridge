@@ -144,8 +144,9 @@ isn't restarted.
 4. **Record** as in [On-robot bags](#on-robot-bags): long-press the left button, or
    `./glide_robot.sh bag start | bag stop`. Then `pull-bags`. The relay
    (`./glide_robot.sh start`) also works in this mode.
-5. **Switch back:** `./glide_robot.sh nav stop` ends the launch and restarts
-   `glide_launch.service`. Then `./glide_robot.sh uploader start` if the lab wants the
+5. **Switch back:** `./glide_robot.sh nav stop` ends the launch and cleans up its nodes.
+   It does **not** restart `glide_launch.service`; start that by hand when wanted
+   (`systemctl start glide_launch.service` on the robot). Then `./glide_robot.sh uploader start` if the lab wants the
    uploader back on. After a reboot, run `nav start` again; `nav config` only needs
    rerunning after `deploy`.
 
@@ -156,6 +157,53 @@ First-run checks (all of this is untested on the robot):
 - A long-press still plays the recording sound.
 - `top` shows the CPU keeping up: point clouds, filters and Nav2 now run alongside
   recording.
+
+### Keyboard steering test (`teleop`)
+
+`robot/teleop_twist.py` publishes `geometry_msgs/Twist` on `/cmd_vel` from the arrow
+keys, to test how Glide's controller reacts before the affordance model drives it. It
+runs on the robot (DDS there is localhost-only), from the laptop over `ssh -t`:
+
+```bash
+./glide_robot.sh deploy            # once, and after changing robot/
+./glide_robot.sh teleop            # Glide on its kickstand first
+./glide_robot.sh teleop --w-step 0.2 --csv /data/glide_link/teleop.csv
+python3 robot/teleop_twist.py --dry-run   # anywhere: try the keys, nothing published
+```
+
+| Key | Effect |
+|---|---|
+| Left / Right | steering: `angular.z` +/- `w_step` (default 0.1 rad, limit +/-0.785 = 45 deg; + = left) |
+| space | steering straight |
+| Up | `linear.x = 0` |
+| Down / b | `linear.x` more negative / to `-brake_max` (default 0.2). **Off unless `--allow-negative`**: on Glide it drives the wheel motors backwards |
+| q, Ctrl-C | quit, after sending `linear.x = 0` + straight (`--on-quit hold` keeps the current value) |
+
+It starts at `linear.x = 0`, straight, and republishes at 10 Hz. The screen shows the
+command, the nodes listening on `/cmd_vel`, other publishers (with a warning only if
+one actually sends; Nav2's `controller_server` is listed but idle without a goal), and
+the robot's response: `/wheels_headings` (the actuator command), `/wheels_feedback`
+(measured steering, wheel speeds), `/odom` and `/brake_ratio`. `--csv` logs each change
+with wall time, to line up with a bag recorded at the same time.
+
+What the controller does with a Twist, measured on the robot (2026-12-02, kickstand, nav
+mode). Glidance's `alpha_controller` reads `/cmd_vel` and publishes `/wheels_headings`
+(`glide_msgs/DriveCommand`: `steering` rad, `brake_ratio_left/right` 0-100) at 30 Hz
+to the motor board:
+
+- **`angular.z` is the steering angle in rad**, passed straight through
+  (`steering == angular.z`), not a turn rate. Positive = left. The measured steering
+  follows within ~0.04 rad. It steers at any `linear.x`, including 0. Controller limit:
+  `max_heading_angle` 0.785 rad.
+- **Negative `linear.x` drives the wheel motors backwards** (on the kickstand). The
+  controller publishes `/brake_ratio` (`DriveCommand`, both sides) =
+  `round(-linear.x * 100)` (-0.2 -> 20, -0.5 -> 50, -1.0 -> 100), only when the value
+  changes, so it stays in effect after the commands stop. Both wheels drove backwards,
+  faster with each step, strong enough to move Glide on its kickstand, and stopped at 0.
+  On the ground it would drive Glide backwards towards the user: don't use it there
+  without someone holding the handle.
+- **`linear.x >= 0` does nothing**: no braking even while the wheels roll (pushed with
+  `linear.x = 0` held), so there is no speed-limit behaviour.
 
 ## Using it from code
 
@@ -265,7 +313,8 @@ The Gazebo sim can also be read through rosbridge (`--backend rosbridge`,
 | `robot/glide_link_relay.py` | relay: ROS 2 topics -> TCP, encodes images, serves many clients |
 | `robot/run_relay.sh` | starts the relay with the robot service's DDS environment |
 | `robot/make_nav_config.py` | runs on the robot: builds the data-collection + costmap config for `nav` mode |
-| `glide_robot.sh` | laptop helper: deploy/start/stop relay, uploader, bags, `nav` mode, info |
+| `robot/teleop_twist.py` | runs on the robot: arrow keys -> `Twist` on `/cmd_vel`, with live feedback (`glide_robot.sh teleop`) |
+| `glide_robot.sh` | laptop helper: deploy/start/stop relay, uploader, bags, `nav` mode, teleop, info |
 | `fetch_bags.sh` | download bags from the project Google Drive (rclone) |
 | `glide_bridge/ros/` | ROS 2 nodes: MCAP replay onto the robot's camera topics, matplotlib stream viewer |
 | `demos/` | runnable visual checks (`stream_demo.sh`, synthetic bag generator) |
