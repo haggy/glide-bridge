@@ -31,6 +31,8 @@
 #
 # Nothing here publishes /cmd_vel; it can't move the robot. Close both windows to stop.
 # --snapshot X.png saves X.png (images) and X_stats.png (statistics).
+# The statistics window's Start / Pause / Stop buttons record the images window to
+# data/plots/recordings/link_<date>_<time>.mp4 (H.264; VIEWER_ARGS="--record-fps 15").
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source env/activate_ros.sh

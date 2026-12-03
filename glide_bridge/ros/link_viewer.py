@@ -18,7 +18,17 @@ raw forward camera (``/camera_up/color``)       raw ``/local_costmap/costmap`` (
 ==============================================  ============================================
 
 Figure 2, statistics: the per-topic rate table | robot state (odometry, costmap, camera
-intrinsics, tf and link details).
+intrinsics, tf and link details), and **Start / Pause / Stop** buttons that record
+figure 1 (only) to an H.264 MP4 (:class:`RecordControls`):
+
+- **Start** begins a new recording, or resumes a paused one right after its last frame.
+- **Pause** stops capturing; the frames so far are kept.
+- **Stop** finishes the file: ``data/plots/recordings/link_<YYYY-mm-dd_HH-MM-SS>.mp4``
+  under the current directory (``--record-dir``). Closing the windows while recording
+  also saves it.
+
+Video time follows wall time at ``--record-fps`` (default 10; the figure redraws at
+~5 Hz, so frames repeat), minus the paused stretches.
 
 ``--navfn`` runs the affordance model and planner on what arrives through the link,
 exactly as ``demos/stream_demo.sh`` does on a bag replay
@@ -275,8 +285,83 @@ def render_table(st: LinkState, now: float) -> str:
     return "\n".join(rows)
 
 
-def build_windows(st: LinkState, nav: Sequence[Any] = (), worker: Any = None
-                  ) -> tuple[list["matplotlib.figure.Figure"], list[Callable[[int], list]]]:
+class RecordControls:
+    """Start / Pause / Stop buttons that record one figure to an MP4.
+
+    Parameters
+    ----------
+    target : matplotlib.figure.Figure
+        Figure to record: every time it draws, its canvas is grabbed
+        (:class:`glide_bridge.ros.viewer.VideoRecorder`).
+    button_axes : sequence of 3 matplotlib.axes.Axes
+        Where the Start, Pause and Stop buttons go (on another figure).
+    out_dir : Path
+        Recordings go to ``out_dir/link_<YYYY-mm-dd_HH-MM-SS>.mp4``.
+    fps : float
+        Video frame rate, frames/s.
+
+    Notes
+    -----
+    States: idle -> (Start) recording <-> (Pause / Start) paused -> (Stop) idle. Stop is
+    also called on exit, so a recording still running when the windows close is saved.
+    """
+
+    def __init__(self, target: "matplotlib.figure.Figure", button_axes: Sequence[Any],
+                 out_dir: Path, fps: float) -> None:
+        from matplotlib.widgets import Button
+        self.target, self.out_dir, self.fps = target, out_dir, fps
+        self.recorder: Any = None                 # VideoRecorder while recording/paused
+        self.message = "not recording"
+        colors = (("#c8e6c9", "#a5d6a7"), ("#fff3c4", "#ffe082"), ("#ffcdd2", "#ef9a9a"))
+        self.buttons = [Button(ax, label, color=c, hovercolor=h)
+                        for ax, label, (c, h) in zip(button_axes, ("Start", "Pause", "Stop"),
+                                                     colors)]
+        for b, cb in zip(self.buttons, (self.start, self.pause, self.stop)):
+            b.on_clicked(lambda _e, cb=cb: cb())
+        target.canvas.mpl_connect("draw_event", self._on_draw)
+
+    def _on_draw(self, _event: Any) -> None:
+        if self.recorder is not None:
+            self.recorder.grab(self.target)
+
+    def start(self) -> None:
+        """Start a new recording, or resume the paused one."""
+        if self.recorder is None:
+            from .viewer import VideoRecorder
+            path = self.out_dir / f"link_{time.strftime('%Y-%m-%d_%H-%M-%S')}.mp4"
+            self.recorder = VideoRecorder(path, self.fps)
+            print(f"recording figure 1 to {path}")
+        else:
+            self.recorder.resume()
+        self.target.canvas.draw_idle()
+
+    def pause(self) -> None:
+        """Freeze capture, keeping the frames so far."""
+        if self.recorder is not None:
+            self.recorder.pause()
+
+    def stop(self) -> None:
+        """Finish and save the recording (no-op when idle)."""
+        if self.recorder is None:
+            return
+        rec, self.recorder = self.recorder, None
+        rec.close()
+        self.message = (f"saved {rec.path} ({rec.seconds:.1f} s)" if rec.n_written
+                        else "nothing recorded")
+
+    def status(self) -> str:
+        """One line for the statistics figure."""
+        rec = self.recorder
+        if rec is None:
+            return self.message
+        state = "PAUSED" if rec.paused else "REC"
+        return f"{state}  {rec.seconds:5.1f} s  -> {rec.path.name}"
+
+
+def build_windows(st: LinkState, nav: Sequence[Any] = (), worker: Any = None,
+                  record_dir: Path = Path("data/plots/recordings"), record_fps: float = 10.0
+                  ) -> tuple[list["matplotlib.figure.Figure"], list[Callable[[int], list]],
+                             RecordControls]:
     """The two figures and their refresh functions (for ``FuncAnimation``).
 
     Parameters
@@ -295,6 +380,9 @@ def build_windows(st: LinkState, nav: Sequence[Any] = (), worker: Any = None
         color | raw costmap; without, only row 2. Statistics: the rate table | robot state.
     updates : list of callable
         One per figure: ``update(frame_index) -> []``.
+    controls : RecordControls
+        The statistics figure's Start / Pause / Stop buttons, recording the images
+        figure to ``record_dir`` at ``record_fps``.
     """
     import matplotlib.pyplot as plt
 
@@ -326,10 +414,17 @@ def build_windows(st: LinkState, nav: Sequence[Any] = (), worker: Any = None
             nav_panels.append((m, ax, ax.imshow(np.zeros((2, 2, 3), np.uint8)), label, [-1, 0]))
 
     # --- figure 2: statistics
-    fig_s = plt.figure(figsize=(15, 3.0), layout="constrained")
+    fig_s = plt.figure(figsize=(15, 3.5), layout="constrained")
     fig_s.canvas.manager.set_window_title("Glide link: statistics")
-    gs_s = fig_s.add_gridspec(1, 2)
+    gs_s = fig_s.add_gridspec(2, 2, height_ratios=[1, 0.13])
     ax_tab, ax_det = fig_s.add_subplot(gs_s[0, 0]), fig_s.add_subplot(gs_s[0, 1])
+    gs_b = gs_s[1, :].subgridspec(1, 5, width_ratios=[1, 1, 1, 0.2, 9])
+    controls = RecordControls(fig, [fig_s.add_subplot(gs_b[0, i]) for i in range(3)],
+                              record_dir, record_fps)
+    ax_rec = fig_s.add_subplot(gs_b[0, 4])
+    ax_rec.set_axis_off()
+    txt_rec = ax_rec.text(0, 0.5, "", family="monospace", fontsize=10, va="center",
+                          ha="left", transform=ax_rec.transAxes)
     for a in (ax_tab, ax_det):
         a.set_axis_off()
     txt_tab = ax_tab.text(0, 1, "", family="monospace", fontsize=9, va="top", ha="left",
@@ -383,9 +478,12 @@ def build_windows(st: LinkState, nav: Sequence[Any] = (), worker: Any = None
         now = time.time()
         txt_tab.set_text(render_table(st, now))
         txt_det.set_text(render_details(st, now))
+        line = controls.status()
+        txt_rec.set_text(("\u25cf " if line.startswith("REC") else "") + "figure 1 video: " + line)
+        txt_rec.set_color("#c62828" if line.startswith("REC") else "black")
         return []
 
-    return [fig, fig_s], [update_images, update_stats]
+    return [fig, fig_s], [update_images, update_stats], controls
 
 
 def parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str]]:
@@ -403,6 +501,11 @@ def parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str
                    help="with --navfn: when the goal is lost, keep showing the last planner "
                         "field for up to N planner updates (~3-5 Hz) before clearing it; "
                         "0 clears immediately (default: %(default)s)")
+    p.add_argument("--record-dir", type=Path, default=Path("data/plots/recordings"),
+                   help="where the Start/Pause/Stop buttons save figure 1 videos "
+                        "(default: %(default)s, relative to the current directory)")
+    p.add_argument("--record-fps", type=float, default=10.0,
+                   help="video frame rate of those recordings (default: %(default)s)")
     return p.parse_known_args(argv)
 
 
@@ -525,13 +628,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     spin_thread.start()
     if worker is not None:
         worker.start()
-    figs, updates = build_windows(st, nav, worker)
+    figs, updates, controls = build_windows(st, nav, worker, args.record_dir,
+                                            args.record_fps)
     t0 = time.time()
     try:
         if args.headless:
             while rclpy.ok() and (args.duration is None or time.time() - t0 < args.duration):
                 for update in updates:
                     update(0)
+                if controls.recorder is not None:
+                    figs[0].canvas.draw()      # no GUI redraws: draw for the recording
                 time.sleep(0.25)
         else:
             anims = [FuncAnimation(f, u, interval=200, cache_frame_data=False)
@@ -547,6 +653,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        controls.stop()                    # save a recording still running at exit
         if args.snapshot:
             args.snapshot.parent.mkdir(parents=True, exist_ok=True)
             paths = [args.snapshot, args.snapshot.with_name(args.snapshot.stem + "_stats"

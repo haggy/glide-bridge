@@ -117,6 +117,10 @@ class VideoRecorder:
     current canvas as are due, ``n_due = floor((t - t0) * fps) - n_written``, so video
     time tracks wall time even when the GUI timer runs late. Frames keep the size of the
     first grab (later ones are resized; H.264 needs even sizes, so it is rounded down).
+
+    :meth:`pause` stops writing; :meth:`resume` moves ``t0`` forward by the time spent
+    paused, so the video continues right after its last frame (no gap, no repeated
+    frames for the pause).
     """
 
     def __init__(self, path: Path, fps: float) -> None:
@@ -125,6 +129,7 @@ class VideoRecorder:
         self._writer = None                       # cv2.VideoWriter, opened on first grab
         self._size: tuple[int, int] = (0, 0)      # (W, H) px
         self._t0 = 0.0
+        self._paused_at: float | None = None      # wall time of pause(), s
         self.n_written = 0
 
     def _open(self, size: tuple[int, int]) -> None:
@@ -146,9 +151,32 @@ class VideoRecorder:
                 return
         raise RuntimeError(f"OpenCV can't write {self.path} (tried {', '.join(codecs)})")
 
+    @property
+    def paused(self) -> bool:
+        return self._paused_at is not None
+
+    @property
+    def seconds(self) -> float:
+        """Length of the video written so far, s."""
+        return self.n_written / self.fps
+
+    def pause(self) -> None:
+        """Stop writing frames until :meth:`resume`; grabs in between are ignored."""
+        if self._paused_at is None:
+            self._paused_at = time.time()
+
+    def resume(self) -> None:
+        """Continue writing right after the last frame written before :meth:`pause`."""
+        if self._paused_at is not None:
+            if self._writer is not None:
+                self._t0 += time.time() - self._paused_at
+            self._paused_at = None
+
     def grab(self, fig: "matplotlib.figure.Figure") -> None:
         """Append the figure's last drawn canvas, repeated as wall time requires."""
         import cv2
+        if self._paused_at is not None:
+            return
         rgba: np.ndarray = np.asarray(fig.canvas.buffer_rgba())   # (H, W, 4) uint8
         if self._writer is None:
             h, w = rgba.shape[:2]
