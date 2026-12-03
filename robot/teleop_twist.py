@@ -6,8 +6,11 @@ robot's Cyclone DDS is bound to localhost, so a laptop can't publish to it direc
 it from the laptop with ``./glide_robot.sh teleop`` (SSH with a terminal) after
 ``./glide_robot.sh deploy``.
 
-Keys
-----
+Two modes, matching the two steering paths on Glide. Both publish the same Twist; only
+the meaning of the keys and the limits change.
+
+``--mode standard`` (default): Glidance's ``alpha_controller`` (``nav start``)
+
 ==========  =================================================================
 Up          release the brakes: ``linear.x = 0``
 Down        one step more negative: ``linear.x -= brake_max / brake_steps``
@@ -19,10 +22,23 @@ b           ``linear.x = -brake_max`` (only with ``--allow-negative``)
 q, Ctrl-C   quit; sends brakes released + straight (``--on-quit hold`` keeps the brake)
 ==========  =================================================================
 
-It starts with the brakes released and straight (what an idle Glide already has), and
-publishes the current command continuously at ``--rate`` Hz. The console shows the
-command, who else is on ``/cmd_vel``, the robot's response (``/brake_ratio``,
-``/wheels_headings``, ``/wheels_feedback``, ``/odom``) and a log of key events.
+``--mode differential``: ``diff_drive.py`` (``nav start --diff`` + ``diff start``), which
+reads ``linear.x`` as an assist speed (never negative) and ``angular.z`` as a yaw rate
+
+==========  =================================================================
+Up / Down   assist speed one step up / down: ``linear.x`` in ``[0, v_max]`` (0 = the
+            person pushes, no assist)
+Left/Right  yaw rate one step left / right: ``angular.z`` (rad/s, max ``+-w_max``)
+space       straight (``angular.z = 0``)
+b           no assist (``linear.x = 0``)
+q, Ctrl-C   quit; sends ``linear.x = 0``, ``angular.z = 0``
+==========  =================================================================
+
+It starts at zero (brakes released / no assist, straight) and publishes the current
+command continuously at ``--rate`` Hz. The console shows the command, who else is on
+``/cmd_vel``, the robot's response (``/brake_ratio``, ``/wheels_headings``,
+``/wheels_feedback``, ``/odom``; ``/diff_drive/status`` in differential mode) and a log
+of key events.
 
 Examples
 --------
@@ -30,6 +46,7 @@ Examples
 
     ./glide_robot.sh deploy && ./glide_robot.sh teleop           # from the laptop
     ./glide_robot.sh teleop --brake-steps 10 --w-step 0.05       # options pass through
+    ./glide_robot.sh teleop --mode differential                  # with diff_drive.py
     python3 robot/teleop_twist.py --dry-run                      # anywhere, no ROS:
                                                                  # try the keys/display
     # on the robot, by hand (same DDS environment as glide_launch.service):
@@ -95,6 +112,7 @@ KEYS: dict[bytes, str] = {
 # Feedback topics shown when they exist; topics whose type ends in one of
 # AUTO_WATCH_TYPES are added as they appear (the DriveCommand topic name is unconfirmed).
 DEFAULT_WATCH: tuple[str, ...] = ("/wheels_headings", "/wheels_feedback", "/odom", "/brake_ratio")
+DIFF_WATCH: tuple[str, ...] = ("/diff_drive/status", "/wheels_feedback", "/odom")
 AUTO_WATCH_TYPES: tuple[str, ...] = ("/DriveCommand", "/DriveFeedback")
 
 
@@ -105,25 +123,32 @@ class Command:
     Parameters
     ----------
     brake_max : float
-        ``-linear.x`` at full brake (1.0 = brake ratio 100, the controller's maximum).
+        Standard mode: ``-linear.x`` at full brake (1.0 = brake ratio 100, the
+        controller's maximum). Differential mode: the assist speed limit ``v_max``, m/s.
     brake_steps : int
-        Down presses from released to full brake.
+        Down presses from released to full brake (differential: Up presses from 0 to
+        ``v_max``).
     w_step : float
-        ``angular.z`` (steering angle on Glide) change per Left/Right press, rad.
+        ``angular.z`` change per Left/Right press: rad (steering angle) in standard
+        mode, rad/s (yaw rate) in differential mode.
     w_max : float
-        ``|angular.z|`` limit, rad (rounded down to whole steps).
+        ``|angular.z|`` limit (rounded down to whole steps).
+    mode : str
+        ``"standard"`` or ``"differential"``.
 
     Notes
     -----
-    ``linear.x = -brake_max * brake_level / brake_steps`` (0 = released),
-    ``angular.z = steer_level * w_step``. Expected brake ratio on the robot:
-    ``round(-linear.x * 100)``.
+    Standard: ``linear.x = -brake_max * brake_level / brake_steps`` (0 = released),
+    expected brake ratio on the robot ``round(-linear.x * 100)``.
+    Differential: ``linear.x = +brake_max * brake_level / brake_steps`` (assist speed).
+    Both: ``angular.z = steer_level * w_step``.
     """
 
     brake_max: float
     brake_steps: int
     w_step: float
     w_max: float
+    mode: str = "standard"
     brake_level: int = 0
     steer_level: int = 0
 
@@ -131,9 +156,15 @@ class Command:
         self.steer_max: int = max(1, int(math.floor(self.w_max / self.w_step + 1e-9)))
 
     @property
+    def diff(self) -> bool:
+        return self.mode == "differential"
+
+    @property
     def v(self) -> float:
-        """``linear.x``: 0 (released) down to ``-brake_max`` (full brake)."""
-        return -self.brake_max * self.brake_level / self.brake_steps + 0.0   # no -0.0
+        """``linear.x``. Standard: 0 (released) down to ``-brake_max``.
+        Differential: 0 (no assist) up to ``+brake_max`` (= ``v_max``)."""
+        sign = 1.0 if self.diff else -1.0
+        return sign * self.brake_max * self.brake_level / self.brake_steps + 0.0   # no -0.0
 
     @property
     def w(self) -> float:
@@ -166,13 +197,20 @@ class Command:
         """
         v0, w0 = self.v, self.w
         b0, s0 = self.brake_level, self.steer_level
-        if action == "up":
+        if self.diff:                       # assist speed: Up faster, Down slower, b none
+            if action == "up":
+                self.brake_level = min(self.brake_steps, self.brake_level + 1)
+            elif action == "down":
+                self.brake_level = max(0, self.brake_level - 1)
+            elif action == "full_brake":
+                self.brake_level = 0
+        elif action == "up":
             self.brake_level = 0
         elif action == "down":
             self.brake_level = min(self.brake_steps, self.brake_level + 1)
         elif action == "full_brake":
             self.brake_level = self.brake_steps
-        elif action == "left":
+        if action == "left":
             self.steer_level = min(self.steer_max, self.steer_level + 1)
         elif action == "right":
             self.steer_level = max(-self.steer_max, self.steer_level - 1)
@@ -181,10 +219,14 @@ class Command:
         if (b0, s0) == (self.brake_level, self.steer_level):
             return f"{action}: no change (limit)"
         parts: list[str] = []
-        if b0 != self.brake_level:
+        if b0 != self.brake_level and self.diff:
+            parts.append(f"assist {self.brake_frac:.0%}, linear.x {v0:+.3f} -> {self.v:+.3f} m/s")
+        elif b0 != self.brake_level:
             parts.append(f"negative {self.brake_frac:.0%} (/brake_ratio {self.expected_ratio}), "
                          f"linear.x {v0:+.2f} -> {self.v:+.2f}")
-        if s0 != self.steer_level:
+        if s0 != self.steer_level and self.diff:
+            parts.append(f"angular.z {w0:+.2f} -> {self.w:+.2f} rad/s yaw rate ({steer_word(self.w)})")
+        elif s0 != self.steer_level:
             parts.append(f"angular.z {w0:+.2f} -> {self.w:+.2f} rad = {math.degrees(self.w):+.0f} deg "
                          f"({steer_word(self.w)})")
         return f"{action}: " + "; ".join(parts)
@@ -254,6 +296,17 @@ class RosLink:
         self.running = True
         self.thread = threading.Thread(target=self._spin, daemon=True)
         self.thread.start()
+        # Graph queries block for up to ~0.5 s under the robot's load; on the key/publish
+        # loop they caused 150-530 ms gaps in /cmd_vel (diff_drive then went neutral).
+        threading.Thread(target=self._graph_loop, daemon=True).start()
+
+    def _graph_loop(self) -> None:
+        while self.running:
+            try:
+                self.refresh_graph()
+            except Exception:                      # shutting down, or a transient DDS error
+                pass
+            time.sleep(1.0)
 
     def _spin(self) -> None:
         while self.running and self.rclpy.ok():
@@ -268,6 +321,39 @@ class RosLink:
         vw = (msg.linear.x, msg.angular.z)
         if not any(abs(vw[0] - a) < 1e-6 and abs(vw[1] - b) < 1e-6 for a, b in list(self.recent_sent)):
             self.foreign.update(count=self.foreign["count"] + 1, last=time.monotonic(), value=vw)
+
+    def start_publishing(self, rate_hz: float, get_cmd: Callable[[], tuple[float, float]]) -> None:
+        """Publish ``get_cmd()`` at a fixed rate from its own thread.
+
+        Notes
+        -----
+        Publishing from the key/display loop gave 150-530 ms gaps on the loaded robot
+        (redraws and graph queries delayed it), and ``diff_drive.py`` goes neutral after
+        0.5 s without a Twist. ``sent``, ``last_sent`` and ``max_gap_s`` (since the last
+        read) report how it is keeping up.
+        """
+        self.sent = 0
+        self.last_sent = 0.0
+        self.max_gap_s = 0.0
+        self.pub_running = True
+
+        def loop() -> None:
+            period = 1.0 / rate_hz
+            nxt = time.monotonic()
+            while self.pub_running:
+                v, w = get_cmd()
+                now = time.monotonic()
+                if self.last_sent:
+                    self.max_gap_s = max(self.max_gap_s, now - self.last_sent)
+                self.publish(v, w)
+                self.sent += 1
+                self.last_sent = now
+                nxt += period
+                if nxt < now:                         # fell behind: don't burst
+                    nxt = now + period
+                time.sleep(max(0.0, nxt - time.monotonic()))
+        self.pub_thread = threading.Thread(target=loop, daemon=True)
+        self.pub_thread.start()
 
     def publish(self, v: float, w: float) -> None:
         msg = self.Twist()
@@ -309,7 +395,10 @@ class RosLink:
         return cb
 
     def close(self, v: float, w: float, final_msgs: int = 3) -> None:
-        """Publish a final command a few times, then shut down."""
+        """Stop the publishing thread, publish a final command a few times, shut down."""
+        self.pub_running = False
+        if getattr(self, "pub_thread", None) is not None:
+            self.pub_thread.join(timeout=1.0)
         for _ in range(final_msgs):
             self.publish(v, w)
             time.sleep(0.05)
@@ -334,6 +423,19 @@ def summarize(msg: Any, max_fields: int = 6) -> str:
     """
     if isinstance(msg, str):
         return msg
+    data = getattr(msg, "data", None)
+    if isinstance(data, str) and data.startswith("{"):          # diff_drive status JSON
+        try:
+            import json
+            s = json.loads(data)
+            out = (f"{s.get('reason')}  levels L{s.get('left')} R{s.get('right')} "
+                   f"(sent {s.get('output')})  wheels {s.get('v_l'):+.3f} {s.get('v_r'):+.3f} m/s  "
+                   f"yaw {s.get('w_meas'):+.2f} (target {s.get('w_target'):+.2f})  {s.get('mode')}")
+            if s.get("other_wheels_feedback_publishers"):
+                out += f"  WARNING other /wheels_feedback: {s['other_wheels_feedback_publishers']}"
+            return out
+        except (ValueError, TypeError):
+            return data[:120]
     if hasattr(msg, "twist") and hasattr(msg, "pose") and hasattr(msg.twist, "twist"):
         tw = msg.twist.twist
         return f"v {tw.linear.x:+.2f} m/s   w {tw.angular.z:+.2f} rad/s (actual)"
@@ -441,6 +543,14 @@ def read_actions(fd: int, timeout_s: float) -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--mode", choices=("standard", "differential"), default="standard",
+                    help="standard: Glidance's alpha_controller (angular.z = steering angle); "
+                         "differential: diff_drive.py (linear.x = assist speed, angular.z = yaw "
+                         "rate). Default standard")
+    ap.add_argument("--v-max", type=float, default=0.14,
+                    help="differential: assist speed at the top Up step, m/s (default 0.14)")
+    ap.add_argument("--v-steps", type=int, default=7,
+                    help="differential: Up presses from 0 to --v-max (default 7 = 0.02 m/s each)")
     ap.add_argument("--topic", default="/cmd_vel", help="Twist topic (default /cmd_vel)")
     ap.add_argument("--rate", type=float, default=10.0, help="publish rate, Hz (default 10)")
     ap.add_argument("--allow-negative", action="store_true",
@@ -456,14 +566,15 @@ def main() -> int:
                          "controller only sends a brake ratio when it changes, so a held "
                          "brake stays on after the script exits")
     ap.add_argument("--w-step", type=float, default=0.1,
-                    help="angular.z (= steering angle on Glide) per Left/Right press, rad "
-                         "(default 0.1 = 5.7 deg)")
-    ap.add_argument("--w-max", type=float, default=0.785,
-                    help="|angular.z| limit, rad (default 0.785 = 45 deg, alpha_controller's "
-                         "max_heading_angle)")
-    ap.add_argument("--watch", default=",".join(DEFAULT_WATCH),
-                    help="comma-separated feedback topics (DriveCommand/DriveFeedback "
-                         "topics are added automatically)")
+                    help="angular.z per Left/Right press: rad of steering angle (standard), "
+                         "rad/s of yaw rate (differential). Default 0.1")
+    ap.add_argument("--w-max", type=float, default=None,
+                    help="|angular.z| limit (default 0.785 rad = alpha_controller's "
+                         "max_heading_angle; differential 0.6 rad/s = diff_drive's --w-max)")
+    ap.add_argument("--watch", default=None,
+                    help="comma-separated feedback topics (default: "
+                         f"{','.join(DEFAULT_WATCH)}; differential: {','.join(DIFF_WATCH)}. "
+                         "DriveCommand/DriveFeedback topics are added automatically)")
     ap.add_argument("--csv", type=str, default=None,
                     help="append every command change to this CSV (wall time, linear.x, "
                          "angular.z, event) to line up with a bag later")
@@ -474,13 +585,21 @@ def main() -> int:
     args = ap.parse_args()
     if args.rate <= 0 or args.brake_steps < 1 or args.w_step <= 0 or not 0 < args.brake_max <= 1:
         ap.error("--rate, --brake-steps and --w-step must be > 0, 0 < --brake-max <= 1")
+    diff = args.mode == "differential"
+    if diff and (args.v_steps < 1 or not 0 < args.v_max <= 0.3):
+        ap.error("--v-steps must be >= 1 and 0 < --v-max <= 0.3 m/s")
+    if args.w_max is None:
+        args.w_max = 0.6 if diff else 0.785
+    if args.watch is None:
+        args.watch = ",".join(DIFF_WATCH if diff else DEFAULT_WATCH)
 
     if not sys.stdin.isatty():
         print("teleop needs a terminal for the keys (from the laptop: ./glide_robot.sh teleop, "
               "which runs ssh -t)", file=sys.stderr)
         return 2
 
-    cmd = Command(args.brake_max, args.brake_steps, args.w_step, args.w_max)
+    cmd = (Command(args.v_max, args.v_steps, args.w_step, args.w_max, mode="differential") if diff
+           else Command(args.brake_max, args.brake_steps, args.w_step, args.w_max))
     link: RosLink | None = None
     if not args.dry_run:
         try:
@@ -518,23 +637,23 @@ def main() -> int:
     fd = sys.stdin.fileno()
     old_tty = termios.tcgetattr(fd)
     tty.setcbreak(fd)                       # keys arrive immediately, no echo; Ctrl-C works
-    period = 1.0 / args.rate
     t_start = time.monotonic()
-    next_pub = t_start
-    next_graph = t_start
     next_draw = t_start
-    sent = 0
-    last_sent = 0.0
     last_key = t_start
-    log_event(f"start: brakes released, straight ({'DRY RUN, nothing published' if link is None else 'publishing on ' + args.topic})")
+    max_gap_shown = 0.0
+    sent = 0
+    if link is not None:
+        link.start_publishing(args.rate, lambda: (cmd.v, cmd.w))
+    log_event(f"start [{args.mode}]: {'no assist' if diff else 'brakes released'}, straight "
+              f"({'DRY RUN, nothing published' if link is None else 'publishing on ' + args.topic})")
     try:
         while True:
             now = time.monotonic()
-            for action in read_actions(fd, min(next_pub, next_draw) - now):
+            for action in read_actions(fd, next_draw - now):
                 last_key = time.monotonic()
                 if action == "quit":
                     raise KeyboardInterrupt
-                if action in ("down", "full_brake") and not args.allow_negative:
+                if action in ("down", "full_brake") and not args.allow_negative and not diff:
                     log_event(f"{action}: ignored (negative linear.x drives the motors "
                               "backwards; start with --allow-negative to enable)")
                     continue
@@ -542,17 +661,12 @@ def main() -> int:
                 if change:
                     log_event(change)
             now = time.monotonic()
-            if now >= next_graph and link is not None:
-                link.refresh_graph()
-                next_graph = now + 1.0
-            if now >= next_pub:
-                if link is not None:
-                    link.publish(cmd.v, cmd.w)
-                sent += 1
-                last_sent = now
-                next_pub += period
-                if next_pub < now:                       # fell behind: don't burst
-                    next_pub = now + period
+            sent = link.sent if link is not None else int((now - t_start) * args.rate)
+            last_sent = link.last_sent if link is not None and link.last_sent else now
+            if link is not None and link.max_gap_s > 0.25 and link.max_gap_s > max_gap_shown:
+                max_gap_shown = link.max_gap_s
+                log_event(f"WARNING: {link.max_gap_s * 1000:.0f} ms between Twists "
+                          "(diff_drive goes neutral after 500 ms)")
             if now >= next_draw:
                 if not display.plain:
                     display.draw(render(args, cmd, link, sent, now - t_start, now - last_sent,
@@ -567,12 +681,14 @@ def main() -> int:
         pass
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
-        if args.on_quit == "release":
+        if diff:
+            cmd.apply("full_brake")                          # = no assist in differential
+        elif args.on_quit == "release":
             cmd.apply("up")
         cmd.apply("center")
         if link is not None:
             link.close(cmd.v, cmd.w)
-        what = ("brakes released" if cmd.brake_level == 0
+        what = ("no assist" if diff else "brakes released" if cmd.brake_level == 0
                 else f"brake held at {cmd.brake_frac:.0%} (ratio {cmd.expected_ratio}; stays on)")
         log_event(f"quit: sent {what} + straight" if link else "quit")
         if not display.plain:
@@ -600,20 +716,32 @@ def render(args: argparse.Namespace, cmd: Command, link: RosLink | None, sent: i
     mode = "DRY RUN (not published)" if link is None else f"-> {args.topic}"
     step_pct = 100 / cmd.brake_steps
     lines: list[str] = [
-        f"Glide teleop {mode}   geometry_msgs/Twist @ {args.rate:g} Hz   up {up_s:6.1f} s",
-        f"  keys: Up linear.x 0 | Down more negative ({step_pct:.0f}%, needs --allow-negative) | Left/Right steer "
-        f"+-{cmd.w_step:g} rad | space straight | b max negative | q quit",
-        "",
-        "COMMAND (what is published)",
-        f"  linear.x   {cmd.v:+5.2f}   (negative drives the motors backwards; expected /brake_ratio {cmd.expected_ratio})",
-        f"  negative   {bar(cmd.brake_frac)} {cmd.brake_frac:4.0%}  step {cmd.brake_level}/{cmd.brake_steps}"
-        + (f"   AT -{cmd.brake_max:g}" if cmd.brake_level == cmd.brake_steps else "")
-        + ("   ZERO" if cmd.brake_level == 0 else ""),
-        f"  angular.z  {cmd.w:+5.2f} rad = steering {math.degrees(cmd.w):+5.1f} deg   "
-        f"{steer_word(cmd.w):8s} step {cmd.steer_level:+d}/{cmd.steer_max}",
-        f"  sent {sent} msgs, last {since_pub_s:4.2f} s ago; last key {since_key_s:5.1f} s ago",
-        "",
-    ]
+        f"Glide teleop [{cmd.mode}] {mode}   geometry_msgs/Twist @ {args.rate:g} Hz   up {up_s:6.1f} s"]
+    if cmd.diff:
+        lines += [
+            f"  keys: Up/Down assist +-{cmd.brake_max / cmd.brake_steps:.3f} m/s | Left/Right yaw rate "
+            f"+-{cmd.w_step:g} rad/s | space straight | b no assist | q quit",
+            "",
+            "COMMAND (what is published; diff_drive.py turns it into wheel levels)",
+            f"  linear.x   {cmd.v:+6.3f} m/s assist   {bar(cmd.brake_frac)} step {cmd.brake_level}/{cmd.brake_steps}"
+            + ("   NO ASSIST (person pushes)" if cmd.brake_level == 0 else ""),
+            f"  angular.z  {cmd.w:+5.2f} rad/s yaw rate   {steer_word(cmd.w):8s} "
+            f"step {cmd.steer_level:+d}/{cmd.steer_max}",
+        ]
+    else:
+        lines += [
+            f"  keys: Up linear.x 0 | Down more negative ({step_pct:.0f}%, needs --allow-negative) | Left/Right steer "
+            f"+-{cmd.w_step:g} rad | space straight | b max negative | q quit",
+            "",
+            "COMMAND (what is published)",
+            f"  linear.x   {cmd.v:+5.2f}   (negative drives the motors backwards; expected /brake_ratio {cmd.expected_ratio})",
+            f"  negative   {bar(cmd.brake_frac)} {cmd.brake_frac:4.0%}  step {cmd.brake_level}/{cmd.brake_steps}"
+            + (f"   AT -{cmd.brake_max:g}" if cmd.brake_level == cmd.brake_steps else "")
+            + ("   ZERO" if cmd.brake_level == 0 else ""),
+            f"  angular.z  {cmd.w:+5.2f} rad = steering {math.degrees(cmd.w):+5.1f} deg   "
+            f"{steer_word(cmd.w):8s} step {cmd.steer_level:+d}/{cmd.steer_max}",
+        ]
+    lines += [f"  sent {sent} msgs, last {since_pub_s:4.2f} s ago; last key {since_key_s:5.1f} s ago", ""]
     if link is None:
         lines += ["ROS GRAPH / FEEDBACK: not connected (--dry-run)"]
     else:

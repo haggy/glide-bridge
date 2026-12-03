@@ -204,6 +204,93 @@ to the motor board:
   without someone holding the handle.
 - **`linear.x >= 0` does nothing**: no braking even while the wheels roll (pushed with
   `linear.x = 0` held), so there is no speed-limit behaviour.
+- **The steering joint moves but the body doesn't turn** (2026-12-02, kickstand, held
+  at walking tilt, and walking): the joint encoder reached -0.66 rad for -0.7, but there
+  was no force on the handle and no heading change, in both `/glide_mode` IDLE and
+  OPERATING. The lab's tests in `/data/glide-transport` saw 2-3.5 deg of heading change
+  for a 5 deg joint command. Until the steering gearset is fixed, use differential
+  steering (next section).
+
+### Differential steering (`diff`)
+
+`robot/diff_drive.py` steers by driving the two wheel motors at different strengths,
+forward only, while the person walks. It replaces the standard path
+(`alpha_controller` -> steering joint) and **takes the same `Twist` on `/cmd_vel`**, so
+teleop and, later, the affordance planner work unchanged in either mode. It owns the
+motor-board serial port, so Glidance's motor-board driver must be off; it publishes
+`/wheels_feedback` in its place, so `/odom` and the costmap keep working.
+
+| | Standard | Differential |
+|---|---|---|
+| Start | `nav start` | `nav start --diff`, then `diff start [--armed]` |
+| Actuator | steering joint, via Glidance's driver | wheel motors, `S14 L -R` over serial |
+| `linear.x` | ignored if >= 0; negative drives **backwards** | assist speed 0-0.14 m/s; negative -> 0 |
+| `angular.z` | steering angle, rad | yaw rate, rad/s (`--angular curvature`: `angular.z/linear.x` = curvature) |
+| Teleop | `teleop` | `teleop --mode differential` |
+
+```bash
+./glide_robot.sh deploy && ./glide_robot.sh nav config   # builds both configs
+./glide_robot.sh nav stop                                # if standard nav is running
+./glide_robot.sh nav start --diff                        # stack without the motor driver
+./glide_robot.sh diff start                              # SHADOW: reads encoders, sends nothing
+./glide_robot.sh teleop --mode differential              # Up/Down assist, Left/Right yaw rate
+./glide_robot.sh diff log                                # what it would send, per wheel
+./glide_robot.sh diff start --armed --max-level 2        # drives the motors
+./glide_robot.sh diff stop                               # sends neutral; nav stop also does this
+# back to standard: nav stop, then nav start
+uv run python robot/diff_drive.py --sim --demo --plot data/plots/diff_drive_sim.png   # no robot
+```
+
+**Safety.** Shadow mode is the default; `--armed` drives the motors. Arm on the
+kickstand first, with someone at the power switch: on 2026-11-18 a stationary test on
+alpha033 drove both wheels backwards unexpectedly
+(`/data/glide-transport/one_meter_left_test/INCIDENT_2026-11-18.txt`; it also added a
+start condition to `glide_launch.service`, which our `nav`/`diff` commands don't use).
+The node goes neutral
+(`S14 -0 0`) on: no Twist for 0.5 s, no encoder reply for 0.35 s, the person backing
+up (both wheels rolling backwards; it resumes by itself 0.2 s after that stops, so
+forward assist never pushes against them), a stalled wheel (level >= 4, no progress for 1.5 s: 1 s pause, then it retries),
+a stalled main loop (watchdog), and on exit. It waits for still wheels before the first
+drive, caps levels at `--max-level` (default 4 of 7), and never sends a reverse level.
+The standard mode's `nav start` and `diff start` refuse to run while the other owns the
+motor board.
+
+**Which field drives which wheel:** `./glide_robot.sh diff wheel-test` drives
+`S14 4 -0`, then `S14 0 -4`, 1.5 s each, and reports which encoder moved and which way
+(lift the base so the wheels spin freely if you can; otherwise the body rolls and turns
+both). On alpha033 (2026-12-02): field 1 = left wheel, field 2 = right wheel, both
+forward, no cross-talk (+1154 / +1101 ticks, ~0.09 m/s at level 4 unloaded), so the
+default mapping is right and `--swap-wheels` is not needed. Rerun it after any motor-board
+or wiring change; with a wrong mapping the yaw loop pushes the wrong way and winds up.
+
+**The kickstand can't show turning.** With the wheels on the floor, driving one wheel
+rolls the whole body forward and drags the other wheel at the same speed (2026-12-02:
+`L0 R4` gave +0.13/+0.14 m/s, `L4 R0` +0.22/+0.22), so the measured yaw stays ~0 and the
+yaw loop runs to `--max-level`. Test turning on the ground with someone holding the
+handle, or with the base lifted (per-wheel response only).
+
+**Levels 1-2 are mostly deadband.** The lab saw no clear wheel response at level 1, and
+on the ground needed level 4 for 6-8 rpm (~0.07 m/s). So any nonzero output starts at
+`--min-level` (default 3). Strength: `--max-level` caps every wheel (default 4 of 7;
+`--max-level 7` = full power); with no assist (`linear.x = 0`) a turn is one wheel
+pushing, the other rolling freely.
+
+**Shadow-mode checks** (Glide on its kickstand, `diff log` open): push the Glide
+forward by hand; both `wheels` speeds must go positive (else fix `--wheel-sign`). Turn
+it left by hand; `w` must go positive. Done on alpha033 2026-12-02: forward/back,
+left and right turns all as expected with the default signs. `teleop`'s `/odom` line
+must show `v > 0` pushed forward and `w > 0` turned left (else fix `--feedback-sign`):
+confirmed 2026-12-02 with the default.
+
+Motor-board protocol (ASCII, 115200 baud), from the lab's code and Glidance's driver:
+`S14 <L> -<R>` drive levels 0-7 forward (right mirrored), `S14 -0 0` neutral, `G6 2` ->
+`P6 <l> <r>` encoder counters (int16, wrapping, 5140 ticks/rev), `G16` -> `P16 <deg>`
+steering joint. Glidance's driver sends its "brake ratio" as `S14 -<b> <b>`, the mirror
+image of forward drive: that is why negative `linear.x` drives backwards in the standard
+mode. The controller (`Params` in the code; defaults from the lab's
+`model_differential_settings.json`): feedforward 55.9 levels per m/s plus PI on speed
+for the common level, feedforward `k_v * b/2` per rad/s plus PI on the encoder yaw rate
+for the left/right difference (capped at 4), rate-limited ramps.
 
 ## Using it from code
 
@@ -313,8 +400,9 @@ The Gazebo sim can also be read through rosbridge (`--backend rosbridge`,
 | `robot/glide_link_relay.py` | relay: ROS 2 topics -> TCP, encodes images, serves many clients |
 | `robot/run_relay.sh` | starts the relay with the robot service's DDS environment |
 | `robot/make_nav_config.py` | runs on the robot: builds the data-collection + costmap config for `nav` mode |
-| `robot/teleop_twist.py` | runs on the robot: arrow keys -> `Twist` on `/cmd_vel`, with live feedback (`glide_robot.sh teleop`) |
-| `glide_robot.sh` | laptop helper: deploy/start/stop relay, uploader, bags, `nav` mode, teleop, info |
+| `robot/teleop_twist.py` | runs on the robot: arrow keys -> `Twist` on `/cmd_vel`, with live feedback (`glide_robot.sh teleop`, `--mode differential`) |
+| `robot/diff_drive.py` | runs on the robot: `Twist` -> per-wheel drive levels over the motor-board serial port (differential steering; `glide_robot.sh diff`), shadow mode unless `--armed` |
+| `glide_robot.sh` | laptop helper: deploy/start/stop relay, uploader, bags, `nav` mode (`--diff`), `diff` steering, teleop, info |
 | `fetch_bags.sh` | download bags from the project Google Drive (rclone) |
 | `glide_bridge/ros/` | ROS 2 nodes: MCAP replay onto the robot's camera topics, matplotlib stream viewer |
 | `demos/` | runnable visual checks (`stream_demo.sh`, synthetic bag generator) |

@@ -8,14 +8,17 @@
 #   ./glide_robot.sh uploader stop|start|status
 #                                     Glidance's cloud bag uploader
 #   ./glide_robot.sh bag start|stop   on-robot bag recording (data-collection mode only)
-#   ./glide_robot.sh nav config | start | stop | status | log
+#   ./glide_robot.sh nav config | start [--diff] | stop | status | log
 #                                     data-collection mode + Glidance's local costmap:
 #                                     config builds /data/glide_link/glide_alpha2_dc_nav.yaml
-#                                     on the robot (robot/make_nav_config.py); start stops
+#                                     (and the _diff variant) on the robot
+#                                     (robot/make_nav_config.py); start stops
 #                                     glide_launch.service and launches that config instead;
-#                                     stop ends it but does NOT restart glide_launch.service
-#                                     (start that by hand if wanted). Nav2 gets no goals
-#                                     (goals_orchestrator off), so only the costmap runs.
+#                                     --diff launches it without Glidance's motor-board driver
+#                                     (for `diff start`); stop ends it (and diff_drive) but
+#                                     does NOT restart glide_launch.service (start that by
+#                                     hand if wanted). Nav2 gets no goals (goals_orchestrator
+#                                     off), so only the costmap runs.
 #   ./glide_robot.sh nav cleanup [--dry-run]
 #                                     kill ROS nodes orphaned by a nav launch that died (they
 #                                     keep using CPU and would run twice after the next start);
@@ -26,9 +29,17 @@
 #                                     (default ./data/bags)
 #   ./glide_robot.sh pull-bag NAME [DEST]
 #                                     copy one bag by name, e.g. rosbag2_alpha_033_2026-11-25_22-59-16
+#   ./glide_robot.sh diff start [--armed] [OPTS] | stop | status | log | wheel-test [OPTS]
+#                                     differential steering (robot/diff_drive.py): Twist on
+#                                     /cmd_vel -> per-wheel drive levels over the motor-board
+#                                     serial port. Needs `nav start --diff`. Shadow mode (no
+#                                     output) unless --armed. wheel-test DRIVES each S14
+#                                     field alone (level 4, 1.5 s) and reports which wheel
+#                                     moved (--swap-wheels if swapped).
 #   ./glide_robot.sh teleop [OPTS]    keyboard -> Twist on /cmd_vel (robot/teleop_twist.py):
-#                                     Up release brake, Down brake, Left/Right steer, q quit.
-#                                     Kickstand first. OPTS: --help lists them (e.g. --v-max)
+#                                     standard: Up release brake, Left/Right steer, q quit;
+#                                     --mode differential: Up/Down assist speed, Left/Right
+#                                     yaw rate. Kickstand first. OPTS: --help lists them
 #   ./glide_robot.sh ssh              interactive shell on the robot
 #
 # Run deploy again after changing anything in robot/.
@@ -41,12 +52,25 @@ set -euo pipefail
 HOST=${GLIDE_HOST:-10.42.0.45}
 DEST_DIR=/data/glide_link
 NAV_CFG=$DEST_DIR/glide_alpha2_dc_nav.yaml
+NAV_DIFF_CFG=$DEST_DIR/glide_alpha2_dc_nav_diff.yaml
 # pgrep/pkill -f match the whole command line, and the remote `sh -c '...'` that ssh runs
 # contains the search text itself, so a plain pattern always finds that shell and reports
 # "running". Anchor on the interpreter instead: the real processes start with python3
 # (ros2 is `#!/usr/bin/env python3`; run_relay.sh execs /usr/bin/python3), the shell never does.
-NAV_PAT="^[^ ]*python[0-9.]* [^ ]*ros2 launch .*config:=$NAV_CFG"
+NAV_PAT="^[^ ]*python[0-9.]* [^ ]*ros2 launch .*config:=$DEST_DIR/glide_alpha2_dc_nav(_diff)?[.]yaml"
+NAV_DIFF_PAT="^[^ ]*python[0-9.]* [^ ]*ros2 launch .*config:=$NAV_DIFF_CFG"
 RELAY_PAT='^[^ ]*python[0-9.]* [^ ]*glide_link_relay[.]py'
+# ( -[^ ]+)*: interpreter flags such as -u come before the script path.
+DIFF_PAT='^[^ ]*python[0-9.]*( -[^ ]+)* [^ ]*diff_drive[.]py'
+# Anchored on the executable path (like the patterns above): an unanchored name would
+# match the remote shell running this check, whose command line contains it.
+MOTOR_PAT='^/shared/alpha20_motorboard_driver/lib/[^ ]*alpha20_motorboard_driver_node'
+# Stop diff_drive.py: SIGINT makes it send neutral (S14 -0 0) three times before exiting.
+DIFF_STOP_SH="if pkill -INT -f '$DIFF_PAT'; then
+  for i in \$(seq 10); do pgrep -f '$DIFF_PAT' >/dev/null || break; sleep 0.5; done
+  if pgrep -f '$DIFF_PAT' >/dev/null; then echo 'diff_drive still running; sending TERM'; pkill -TERM -f '$DIFF_PAT'; sleep 2; fi
+  tail -n 1 $DEST_DIR/diff.log
+else echo 'diff_drive not running'; fi"
 # Remote script for `nav cleanup` (and the end of `nav stop`): kill ROS processes left behind
 # when a nav launch dies without stopping its children (they keep running, reparented to
 # init, and a new launch would run a second copy of every node). Glidance's own stack runs
@@ -123,7 +147,8 @@ case "$cmd" in
   deploy)
     R "mkdir -p $DEST_DIR"
     scp "${SSH_OPTS[@]}" -q "$HERE/robot/glide_link_relay.py" "$HERE/robot/run_relay.sh" \
-        "$HERE/robot/make_nav_config.py" "$HERE/robot/teleop_twist.py" "root@$HOST:$DEST_DIR/"
+        "$HERE/robot/make_nav_config.py" "$HERE/robot/teleop_twist.py" "$HERE/robot/diff_drive.py" \
+        "root@$HOST:$DEST_DIR/"
     R "chmod +x $DEST_DIR/*.sh $DEST_DIR/*.py && ls -l $DEST_DIR"
     ;;
   start)
@@ -149,7 +174,8 @@ case "$cmd" in
        for s in glide_launch glidance-rosbag-uploader; do echo -n \"\$s: \"; systemctl is-active \$s.service || true; done
        df -h / /data | sed 1d
        echo -n 'relay: '; pgrep -f '$RELAY_PAT' >/dev/null && echo running || echo stopped
-       echo -n 'dc+costmap launch: '; pgrep -f '$NAV_PAT' >/dev/null && echo running || echo stopped"
+       echo -n 'dc+costmap launch: '; if pgrep -f '$NAV_DIFF_PAT' >/dev/null; then echo 'running (--diff)'; elif pgrep -f '$NAV_PAT' >/dev/null; then echo running; else echo stopped; fi
+       echo -n 'diff_drive: '; pgrep -af '$DIFF_PAT' | grep -q -- --armed && echo ARMED || { pgrep -f '$DIFF_PAT' >/dev/null && echo shadow || echo stopped; }"
     ;;
   uploader)
     case "${1:-status}" in
@@ -168,19 +194,30 @@ case "$cmd" in
   nav)
     case "${1:-status}" in
       config)
-        R "python3 $DEST_DIR/make_nav_config.py --out $NAV_CFG"
+        R "python3 $DEST_DIR/make_nav_config.py --out $NAV_CFG &&
+           python3 $DEST_DIR/make_nav_config.py --no-motorboard --out $NAV_DIFF_CFG"
         ;;
       start)
+        cfg=$NAV_CFG; mb=""; label="dc+costmap"
+        if [ "${2:-}" = --diff ]; then cfg=$NAV_DIFF_CFG; mb="--no-motorboard"; label="dc+costmap --diff (no motor-board driver)"; fi
         R "set -e
-           [ -f $NAV_CFG ] || python3 $DEST_DIR/make_nav_config.py --out $NAV_CFG
-           pgrep -f '$NAV_PAT' >/dev/null && { echo 'dc+costmap launch already running'; exit 0; }
+           [ -f $cfg ] || python3 $DEST_DIR/make_nav_config.py $mb --out $cfg
+           if pgrep -f '$NAV_PAT' >/dev/null; then
+             pgrep -af '$NAV_PAT' | grep -q -- 'config:=$cfg' && { echo '$label launch already running'; exit 0; }
+             echo 'a nav launch with the other config is running; run: nav stop'; exit 1
+           fi
+           if [ -z '$mb' ] && pgrep -f '$DIFF_PAT' >/dev/null; then
+             echo 'diff_drive.py owns the motor-board port; run: diff stop (or nav start --diff)'; exit 1
+           fi
            systemctl stop glide_launch.service
            cd $DEST_DIR   # separate from nohup: see the relay start comment
-           nohup bash -c '$ROSENV exec ros2 launch glide_launchers glide.launch.py rviz:=false config:=$NAV_CFG release:=true' > $DEST_DIR/nav.log 2>&1 < /dev/null &
+           nohup bash -c '$ROSENV exec ros2 launch glide_launchers glide.launch.py rviz:=false config:=$cfg release:=true' > $DEST_DIR/nav.log 2>&1 < /dev/null &
            sleep 5; tail -n 5 $DEST_DIR/nav.log"
-        echo "Launched. Nav2 starts after its launch delay; check with: $0 nav status"
+        echo "Launched $label. Nav2 starts after its launch delay; check with: $0 nav status"
+        [ -n "$mb" ] && echo "Steering: $0 diff start (shadow) once the stack is up."
         ;;
       stop)
+        R "$DIFF_STOP_SH" || true
         R "if pkill -INT -f '$NAV_PAT'; then
              for i in \$(seq 20); do pgrep -f '$NAV_PAT' >/dev/null || break; sleep 1; done
              pgrep -f '$NAV_PAT' >/dev/null && { echo 'still running after 20 s; sending TERM'; pkill -TERM -f '$NAV_PAT'; sleep 3; }
@@ -194,7 +231,8 @@ case "$cmd" in
         ;;
       status)
         R "$ROSENV
-           echo -n 'launch: '; pgrep -f '$NAV_PAT' >/dev/null && echo running || echo stopped
+           echo -n 'launch: '; if pgrep -f '$NAV_DIFF_PAT' >/dev/null; then echo 'running (--diff: no motor-board driver)'; elif pgrep -f '$NAV_PAT' >/dev/null; then echo running; else echo stopped; fi
+           echo -n 'diff_drive: '; pgrep -f '$DIFF_PAT' >/dev/null && echo running || echo stopped
            echo -n 'glide_launch.service: '; systemctl is-active glide_launch.service || true
            # Processes, not ros2 node list: DDS discovery times out under load and printed
            # none of the costmap nodes while they were all running.
@@ -206,7 +244,7 @@ case "$cmd" in
       log)
         R "tail -n ${2:-50} -f $DEST_DIR/nav.log"
         ;;
-      *) echo "nav config|start|stop|status|log|cleanup [--dry-run]"; exit 2 ;;
+      *) echo "nav config|start [--diff]|stop|status|log|cleanup [--dry-run]"; exit 2 ;;
     esac
     ;;
   bags)
@@ -236,6 +274,47 @@ case "$cmd" in
     R "tar -C /data -cf - $b" | tar -C "$dest" -xf -
     du -sh "$dest/$b"
     ;;
+  diff)
+    sub=${1:-status}; shift || true
+    case "$sub" in
+      start)
+        armed=0; for a in "$@"; do [ "$a" = --armed ] && armed=1; done
+        if [ $armed = 1 ]; then
+          echo "ARMED differential drive: the wheel motors will be driven from /cmd_vel."
+          echo "Glide on its kickstand first, someone at the power switch."
+          echo "Stop with: $0 diff stop"
+        fi
+        args=""; for a in "$@"; do args+=" $(printf '%q' "$a")"; done
+        R "[ -f $DEST_DIR/diff_drive.py ] || { echo 'not deployed: run ./glide_robot.sh deploy'; exit 1; }
+           pgrep -f '$DIFF_PAT' >/dev/null && { echo 'diff_drive already running (diff stop first)'; exit 1; }
+           [ \"\$(systemctl is-active glide_launch.service)\" = active ] && { echo 'glide_launch.service is active (its driver owns the board); use: nav start --diff'; exit 1; }
+           pgrep -f '$MOTOR_PAT' >/dev/null && { echo \"Glidance's motor-board driver is running; use: nav stop, then nav start --diff\"; exit 1; }
+           cd $DEST_DIR || exit 1
+           nohup bash -c '$ROSENV exec nice -n -10 python3 -u $DEST_DIR/diff_drive.py$args' > $DEST_DIR/diff.log 2>&1 < /dev/null &
+           sleep 4; grep -v multicast $DEST_DIR/diff.log | tail -n 4"
+        ;;
+      stop)
+        R "$DIFF_STOP_SH"
+        ;;
+      status)
+        R "pgrep -af '$DIFF_PAT' || echo 'diff_drive not running'
+           echo -n 'motor-board driver (Glidance): '; pgrep -f '$MOTOR_PAT' >/dev/null && echo running || echo stopped
+           grep -v multicast $DEST_DIR/diff.log 2>/dev/null | tail -n 3 || true"
+        ;;
+      log)
+        R "tail -n ${1:-50} -f $DEST_DIR/diff.log"
+        ;;
+      wheel-test)
+        master
+        args=""; for a in "$@"; do args+=" $(printf '%q' "$a")"; done
+        ssh -t "${SSH_OPTS[@]}" "root@$HOST" "
+          pgrep -f '$DIFF_PAT' >/dev/null && { echo 'diff_drive is running: diff stop first'; exit 1; }
+          pgrep -f '$MOTOR_PAT' >/dev/null && { echo \"Glidance's motor-board driver is running: nav stop, then nav start --diff\"; exit 1; }
+          exec python3 -u $DEST_DIR/diff_drive.py --armed --wheel-test$args"
+        ;;
+      *) echo "diff start [--armed] [OPTS]|stop|status|log|wheel-test [OPTS]"; exit 2 ;;
+    esac
+    ;;
   teleop)
     # -t: the script reads arrow keys, so it needs a terminal on the robot side. Args are
     # passed through quoted for the remote shell.
@@ -249,5 +328,5 @@ case "$cmd" in
     ssh "${SSH_OPTS[@]}" "root@$HOST"
     ;;
   *)
-    sed -n '2,38p' "$0"; exit 2 ;;
+    sed -n '2,49p' "$0"; exit 2 ;;
 esac
