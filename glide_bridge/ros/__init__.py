@@ -40,3 +40,6 @@ from ..topics import PRESETS, CameraStream
 GLIDE_STREAMS: dict[str, CameraStream] = PRESETS["glide"]
 # Forward and down cameras, color and depth: the viewer shows them as a 2x2 grid.
 DEFAULT_STREAMS: list[str] = ["up_color", "down_color", "up_depth", "down_depth"]
+# Play / pause for glide_bridge.ros.replay: std_msgs/String "play" or "pause", reliable +
+# transient local (latched), so a replay that starts after the sender still gets the state.
+REPLAY_CONTROL_TOPIC: str = "/replay/control"

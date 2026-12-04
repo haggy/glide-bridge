@@ -17,6 +17,7 @@ Examples
     python -m glide_bridge.ros.replay data/bags/bag.mcap --loop --rate 6
     python -m glide_bridge.ros.replay data/bags/bag.mcap --streams up_color up_depth
     python -m glide_bridge.ros.replay data/bags/bag.mcap --extra-topics /tf /tf_static
+    python -m glide_bridge.ros.replay BAG --start-paused     # wait for "play" (see below)
 
 Published (per stream, names from ``glide_bridge.topics.PRESETS["glide"]``)
 -------------------------------------------------------------------------
@@ -40,6 +41,15 @@ Published (per stream, names from ``glide_bridge.topics.PRESETS["glide"]``)
     broadcaster). ``/tf`` transforms are restamped one by one; ``/tf_static`` keeps its
     stamps.
 
+Subscribed
+----------
+``/replay/control`` : std_msgs/msg/String
+    ``"pause"`` holds playback after the message in flight, so every consumer keeps
+    showing its last frame; ``"play"`` resumes with the recorded spacing (the replay
+    clock skips the paused time). Reliable + transient local, so a latched sender
+    reaches a replay started later. ``--start-paused`` waits for the first ``"play"``.
+    The viewer's ``--controls`` window sends these.
+
 Stamps
 ------
 With restamping (the default), every message is stamped
@@ -59,12 +69,14 @@ import argparse
 import heapq
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Iterator, Sequence
 
 import numpy as np
 import rclpy
+from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.publisher import Publisher
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
@@ -72,10 +84,10 @@ from rosidl_runtime_py.utilities import get_message
 from builtin_interfaces.msg import Time
 from nav_msgs.msg import OccupancyGrid, Odometry
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image
-from std_msgs.msg import Header
+from std_msgs.msg import Header, String
 
 from ..mcap_utils import list_topics
-from . import DEFAULT_STREAMS, GLIDE_STREAMS
+from . import DEFAULT_STREAMS, GLIDE_STREAMS, REPLAY_CONTROL_TOPIC
 from .image_msgs import compressed_to_image
 from .mcap_source import BagMessage, RecordedStream, find_recorded, iter_bag
 
@@ -141,6 +153,10 @@ class McapCameraReplay(Node):
     extra_topics : dict[str, str], optional
         More recorded topics to republish as recorded: topic -> type name
         (``tf2_msgs/msg/TFMessage``). See the module's ``--extra-topics`` entry.
+    start_paused : bool
+        Hold before the first message until ``"play"`` arrives on
+        :data:`~glide_bridge.ros.REPLAY_CONTROL_TOPIC`. The node must be spun (e.g. in a
+        thread) for the control messages to arrive.
 
     Notes
     -----
@@ -152,14 +168,21 @@ class McapCameraReplay(Node):
     where :math:`t_0` is the first logged message. Messages are read in log order, so
     the cameras interleave exactly as recorded. If decoding falls behind, messages go
     out immediately and the lag :math:`\\max(0, w_{now} - w_k)` is logged; nothing is
-    skipped.
+    skipped. A pause adds its length to :math:`w_0`, so playback resumes where it stopped.
     """
 
     def __init__(self, bag: Path, streams: list[RecordedStream], rate: float = 1.0,
                  restamp: bool = True, nav_topics: Sequence[str] = (),
                  synthetic: Path | None = None,
-                 extra_topics: dict[str, str] | None = None) -> None:
+                 extra_topics: dict[str, str] | None = None,
+                 start_paused: bool = False) -> None:
         super().__init__("mcap_camera_replay")
+        self._playing = threading.Event()          # set = playing, clear = paused
+        if not start_paused:
+            self._playing.set()
+        control_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                 durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(String, REPLAY_CONTROL_TOPIC, self._on_control, control_qos)
         self.bag, self.streams, self.rate, self.restamp = bag, streams, rate, restamp
         self.synthetic = synthetic
         # Non-camera topic -> publisher. Nav2 publishes the costmap reliable; odom
@@ -200,6 +223,28 @@ class McapCameraReplay(Node):
         self.max_lag_s = 0.0
         self.get_logger().info(f"{bag.name} at {rate}x real time")
 
+    def _on_control(self, msg: String) -> None:
+        """``"play"`` / ``"pause"`` from :data:`REPLAY_CONTROL_TOPIC`."""
+        cmd = msg.data.strip().lower()
+        if cmd == "play" and not self._playing.is_set():
+            self._playing.set()
+            self.get_logger().info("play")
+        elif cmd == "pause" and self._playing.is_set():
+            self._playing.clear()
+            self.get_logger().info("paused")
+        elif cmd not in ("play", "pause"):
+            self.get_logger().warning(f"unknown control {msg.data!r} (want play / pause)")
+
+    def _wait_while_paused(self) -> float:
+        """Block while paused; return the seconds spent waiting (0 when playing)."""
+        if self._playing.is_set():
+            return 0.0
+        t = time.monotonic()
+        while not self._playing.wait(0.1):
+            if not rclpy.ok():
+                break
+        return time.monotonic() - t
+
     def play_once(self) -> int:
         """Publish every recorded frame of every stream once.
 
@@ -227,6 +272,7 @@ class McapCameraReplay(Node):
                 continue
             if t0_ns is None:
                 t0_ns = bm.log_time_ns
+            w0 += self._wait_while_paused()
             delay = w0 + (bm.log_time_ns - t0_ns) * 1e-9 / self.rate - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
@@ -306,6 +352,8 @@ def parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str
                    f"instead of the recorded one; DIR defaults to {SYNTHETIC_DIR}/<bag>")
     p.add_argument("--extra-topics", nargs="+", default=[], metavar="TOPIC",
                    help="more recorded topics to republish as recorded, e.g. /tf /tf_static")
+    p.add_argument("--start-paused", action="store_true",
+                   help=f"publish nothing until 'play' arrives on {REPLAY_CONTROL_TOPIC}")
     return p.parse_known_args(argv)
 
 
@@ -358,7 +406,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     rclpy.init(args=["replay", *ros_args])
     node = McapCameraReplay(args.bag, streams, args.rate, restamp=not args.keep_stamps,
-                            nav_topics=nav_topics, synthetic=synthetic, extra_topics=extra)
+                            nav_topics=nav_topics, synthetic=synthetic, extra_topics=extra,
+                            start_paused=args.start_paused)
+    # Spin in a thread so play / pause messages arrive while play_once() publishes.
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+
+    def spin() -> None:
+        try:
+            executor.spin()
+        except ExternalShutdownException:
+            pass
+
+    spin_thread = threading.Thread(target=spin, daemon=True)
+    spin_thread.start()
+    if args.start_paused:
+        node.get_logger().info(f"paused: waiting for 'play' on {REPLAY_CONTROL_TOPIC}")
     # Give subscribers a moment to discover the publishers so frame 0 isn't lost.
     time.sleep(0.5)
     try:
@@ -380,9 +443,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         # print, not the ROS logger: the context may already be shut down here.
         counts = ", ".join(f"{k} {v}" for k, v in node.published.items())
         print(f"published {counts}; max lag {node.max_lag_s * 1e3:.0f} ms")
-        node.destroy_node()
+        executor.shutdown()
         if rclpy.ok():
             rclpy.shutdown()
+        spin_thread.join(timeout=2.0)
+        node.destroy_node()
     return 0
 
 

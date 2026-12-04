@@ -17,6 +17,9 @@ navigation field toward those hot cells (:mod:`src.nav.navfn`, as panel 3 of
 ``demos/navfn_demo.py``): cost-to-goal, downhill arrows, the lookahead path and desired
 heading (blue) and the ``angular.z`` the planner would send. Nothing is published.
 ``--heatmap-top`` swaps the forward color panel and the heatmap panel below it.
+``--controls`` opens a second window with Play / Pause / Capture for a replay started with
+``--start-paused`` (:class:`ReplayControls`); Capture writes the forward camera's RGB,
+depth and heatmap to ``--capture-dir`` (default ``data/plots/stream_demo_caps``).
 Each panel updates
 independently whenever its own topic delivers a frame. This
 is the consumer end of the pipeline and the visual check for it: if each panel shows
@@ -53,12 +56,14 @@ frames sampled across the run.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import multiprocessing
 import sys
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -590,6 +595,7 @@ class AffordanceWorker:
         self.navfn_hold_frames = navfn_hold_frames
         self.navfn_held = 0                  # no-goal updates skipped since the last goal
         self._navfn_showing_goal = False     # last published field had a goal
+        self._predict_lock = threading.Lock()  # the model, shared with heat_for()
         self._color: tuple[float, np.ndarray] | None = None
         self._depth: deque[tuple[float, np.ndarray]] = deque(maxlen=12)
         self._k: np.ndarray | None = None
@@ -609,6 +615,11 @@ class AffordanceWorker:
             self._stop = True
             self._cv.notify()
         self._thread.join(timeout=2.0)
+
+    def heat_for(self, rgb: np.ndarray) -> np.ndarray:
+        """The heatmap of one frame, (H, W) float32 in [0, 1], from any thread."""
+        with self._predict_lock:
+            return self.predict(rgb)
 
     def add_color(self, img: np.ndarray, stamp: float) -> None:
         """Newest up color frame, (H, W, 3) uint8 RGB; replaces any not yet processed."""
@@ -658,7 +669,8 @@ class AffordanceWorker:
                     costmap = min(self._costmaps, key=lambda c: abs(c[0] - depth[0]),
                                   default=None)
                     odom = min(self._odom, key=lambda o: abs(o[0] - depth[0]), default=None)
-            heat: np.ndarray = self.predict(rgb)                   # (H, W) in [0, 1]
+            with self._predict_lock:
+                heat: np.ndarray = self.predict(rgb)               # (H, W) in [0, 1]
             if _wanted(self.heat_out):
                 self.heat_out.add(overlay(rgb, heat), "rgb8", stamp)
             if depth is None or k is None or depth[1].shape != rgb.shape[:2]:
@@ -865,6 +877,269 @@ class AffordanceProcess:
         self._send("set_costmap", stamp, occupancy, origin, resolution)
 
 
+@dataclass
+class CaptureFrame:
+    """One forward-camera moment for the Capture button.
+
+    Attributes
+    ----------
+    stamp : float
+        Color ``header.stamp``, s (replay clock on a replay).
+    rgb : np.ndarray
+        (H, W, 3) uint8 RGB, the raw color frame.
+    depth : np.ndarray or None
+        (H, W) uint16 depth, mm, registered to color: the up depth frame nearest
+        ``stamp``.
+    depth_dt : float or None
+        Depth stamp minus color stamp, s (the up camera's depth often lags 33-65 ms).
+    heat : np.ndarray or None
+        (H, W) float32 sittability heatmap in [0, 1] for ``rgb``; None without
+        ``--affordance``.
+    k : np.ndarray or None
+        (3, 3) color intrinsics, px.
+    behind_s : float
+        How much older this frame is than the newest color frame received, s (0 when
+        it is the current frame; see :meth:`CaptureBuffer.frame`).
+    """
+
+    stamp: float
+    rgb: np.ndarray
+    depth: np.ndarray | None
+    depth_dt: float | None
+    heat: np.ndarray | None
+    k: np.ndarray | None
+    behind_s: float = 0.0
+
+
+class CaptureBuffer:
+    """Recent up color and depth frames and the intrinsics, for the Capture button.
+
+    Parameters
+    ----------
+    depth_tol_s : float
+        A depth frame belongs to a color frame when their stamps differ by at most this,
+        s (the up camera's depth usually trails color by 33-65 ms).
+    keep : int
+        Frames kept per stream (90 = 15 s at 6 fps).
+
+    Notes
+    -----
+    The robot logged up depth frames up to ~4 s after their color frame (11-26 bags:
+    71 % of color frames are logged before their depth), and a replay publishes in log
+    order. So when the replay is paused, the newest color frame's depth has often not
+    been published yet. :meth:`frame` then falls back to the newest color frame whose
+    depth has arrived, so the saved RGB and depth always belong together.
+    """
+
+    def __init__(self, depth_tol_s: float = 0.1, keep: int = 90) -> None:
+        self.depth_tol_s = depth_tol_s
+        self._lock = threading.Lock()
+        self._color: deque[tuple[float, np.ndarray]] = deque(maxlen=keep)
+        self._depth: deque[tuple[float, np.ndarray]] = deque(maxlen=keep)
+        self._k: np.ndarray | None = None
+
+    def add_color(self, img: np.ndarray, stamp: float) -> None:
+        """Up color frame, (H, W, 3) uint8 RGB, stamp s."""
+        with self._lock:
+            self._color.append((stamp, img))
+
+    def add_depth(self, img: np.ndarray, stamp: float) -> None:
+        """Up depth frame, (H, W) uint16 mm, stamp s."""
+        with self._lock:
+            self._depth.append((stamp, img))
+
+    def set_k(self, k: np.ndarray) -> None:
+        """Color intrinsics (3, 3), px."""
+        with self._lock:
+            self._k = k
+
+    def frame(self) -> CaptureFrame | None:
+        """The newest color frame that has a depth frame within ``depth_tol_s``.
+
+        Returns
+        -------
+        CaptureFrame or None
+            ``heat`` is None (the caller adds it). If no recent color frame has its
+            depth yet, the newest color frame with the nearest depth (``depth_dt``
+            shows the gap). None before any color frame.
+        """
+        with self._lock:
+            colors, depths, k = list(self._color), list(self._depth), self._k
+        if not colors:
+            return None
+        newest = colors[-1][0]
+
+        def nearest(stamp: float) -> tuple[float, np.ndarray] | None:
+            return min(depths, key=lambda d: abs(d[0] - stamp), default=None)
+
+        for stamp, rgb in reversed(colors):
+            d = nearest(stamp)
+            if d is not None and abs(d[0] - stamp) <= self.depth_tol_s:
+                return CaptureFrame(stamp, rgb, d[1], d[0] - stamp, None, k, newest - stamp)
+        stamp, rgb = colors[-1]
+        d = nearest(stamp)
+        return CaptureFrame(stamp, rgb, None if d is None else d[1],
+                            None if d is None else d[0] - stamp, None, k, 0.0)
+
+
+def save_capture(frame: CaptureFrame, out_dir: Path, tag: str = "",
+                 extra: dict[str, object] | None = None,
+                 figure: matplotlib.figure.Figure | None = None) -> list[Path]:
+    """Write one capture as PNGs plus a JSON sidecar.
+
+    Parameters
+    ----------
+    frame : CaptureFrame
+        What to save.
+    out_dir : Path
+        Created if missing.
+    tag : str
+        Prefix for the file names (e.g. the bag name).
+    extra : dict, optional
+        More fields for the JSON (e.g. the checkpoint).
+    figure : matplotlib.figure.Figure, optional
+        Also saved, as it is on screen, to ``<prefix>_figure.png``. Call from the GUI
+        thread.
+
+    Returns
+    -------
+    list of Path
+        The files written: ``<prefix>_rgb.png`` (8-bit RGB), ``<prefix>_depth.png``
+        (16-bit, mm, 0 = no reading), ``<prefix>_heat.png`` (8-bit gray,
+        ``round(255 * heat)``) and ``<prefix>_heat.npy`` (float32 [0, 1]),
+        ``<prefix>_figure.png`` (with ``figure``), ``<prefix>_meta.json``. Depth and
+        heat only when the frame has them.
+    """
+    from PIL import Image as PILImage
+    out_dir.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    prefix = (f"{tag}_" if tag else "") + time.strftime("%Y-%m-%d_%H-%M-%S",
+                                                        time.localtime(now)) \
+        + f"-{int(now * 1000) % 1000:03d}"
+    files: list[Path] = [out_dir / f"{prefix}_rgb.png"]
+    PILImage.fromarray(np.ascontiguousarray(frame.rgb)).save(files[-1])
+    if frame.depth is not None:
+        files.append(out_dir / f"{prefix}_depth.png")
+        PILImage.fromarray(np.ascontiguousarray(frame.depth.astype(np.uint16))).save(files[-1])
+    if frame.heat is not None:
+        heat: np.ndarray = np.clip(frame.heat, 0.0, 1.0).astype(np.float32)   # (H, W)
+        files.append(out_dir / f"{prefix}_heat.png")
+        PILImage.fromarray(np.round(heat * 255).astype(np.uint8)).save(files[-1])
+        files.append(out_dir / f"{prefix}_heat.npy")
+        np.save(files[-1], heat)
+    if figure is not None:
+        files.append(out_dir / f"{prefix}_figure.png")
+        figure.savefig(files[-1])
+    meta = {"color_stamp_s": frame.stamp,
+            "depth_minus_color_s": frame.depth_dt,
+            "behind_newest_color_s": frame.behind_s,
+            "size_hw": list(frame.rgb.shape[:2]),
+            "depth_units": "mm, uint16, 0 = no reading",
+            "heat_png": "round(255 * heat), heat in [0, 1]",
+            "figure_png": "the viewer window at capture time; its panels show the newest "
+                          "frames, behind_newest_color_s after the saved frame",
+            "K": None if frame.k is None else np.asarray(frame.k).tolist(),
+            "files": [f.name for f in files], **(extra or {})}
+    files.append(out_dir / f"{prefix}_meta.json")
+    files[-1].write_text(json.dumps(meta, indent=2))
+    return files
+
+
+class ReplayControls:
+    """Play / Pause / Capture buttons for a replay (figure 2 of the viewer).
+
+    Parameters
+    ----------
+    node : rclpy.node.Node
+        Publishes on :data:`~glide_bridge.ros.REPLAY_CONTROL_TOPIC` (latched).
+    button_axes : sequence of 3 matplotlib.axes.Axes
+        Where the Play, Pause and Capture buttons go.
+    grab : callable
+        Returns the :class:`CaptureFrame` to save (with its heatmap), or None if no
+        frame arrived yet.
+    out_dir : Path
+        Captures go here (:func:`save_capture`).
+    tag : str
+        File-name prefix for captures.
+    extra : dict, optional
+        Added to each capture's JSON.
+    figure : matplotlib.figure.Figure, optional
+        The viewer window, saved with each capture (``<prefix>_figure.png``).
+
+    Notes
+    -----
+    Starts paused: ``"pause"`` is sent (latched) on construction, so a replay run with
+    ``--start-paused`` waits for Play. Pause stops the replay publishing, so every panel
+    keeps its last frame; the model finishes the frame in flight. Capture saves the
+    frame :meth:`CaptureBuffer.frame` picks (the current one unless its depth hasn't
+    arrived yet) with the heatmap computed for that frame, so RGB, depth and heatmap
+    belong together.
+    """
+
+    def __init__(self, node: rclpy.node.Node, button_axes: Sequence[matplotlib.axes.Axes],
+                 grab: Callable[[], CaptureFrame | None], out_dir: Path, tag: str = "",
+                 extra: dict[str, object] | None = None,
+                 figure: matplotlib.figure.Figure | None = None) -> None:
+        from matplotlib.widgets import Button
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from std_msgs.msg import String
+
+        from . import REPLAY_CONTROL_TOPIC
+        self._String = String
+        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                         durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.pub = node.create_publisher(String, REPLAY_CONTROL_TOPIC, qos)
+        self.grab, self.out_dir, self.tag, self.extra = grab, out_dir, tag, extra
+        self.figure = figure
+        self.playing = False
+        self.n_captures = 0
+        self.message = f"captures -> {out_dir}/"
+        colors = (("#c8e6c9", "#a5d6a7"), ("#fff3c4", "#ffe082"), ("#bbdefb", "#90caf9"))
+        self.buttons = [Button(ax, label, color=c, hovercolor=h)
+                        for ax, label, (c, h) in zip(button_axes, ("Play", "Pause", "Capture"),
+                                                     colors)]
+        for b, cb in zip(self.buttons, (self.play, self.pause, self.capture)):
+            b.on_clicked(lambda _e, cb=cb: cb())
+        self._send("pause")
+
+    def _send(self, cmd: str) -> None:
+        self.pub.publish(self._String(data=cmd))
+
+    def play(self) -> None:
+        """Start or resume the replay."""
+        self.playing = True
+        self._send("play")
+
+    def pause(self) -> None:
+        """Hold the replay on the current frame."""
+        self.playing = False
+        self._send("pause")
+
+    def capture(self) -> None:
+        """Save the current RGB, depth and heatmap (:func:`save_capture`)."""
+        frame = self.grab()
+        if frame is None:
+            self.message = "nothing to capture yet (press Play first)"
+            return
+        files = save_capture(frame, self.out_dir, self.tag, self.extra, self.figure)
+        self.n_captures += 1
+        notes = [f"no {n}" for n, v in (("depth", frame.depth), ("heatmap", frame.heat))
+                 if v is None]
+        if frame.behind_s > 0:
+            notes.append(f"frame {frame.behind_s:.2f} s before the current one: its depth "
+                         f"hadn't arrived yet")
+        elif frame.depth_dt is not None and abs(frame.depth_dt) > 0.1:
+            notes.append(f"depth {frame.depth_dt * 1e3:+.0f} ms off")
+        self.message = (f"saved {files[0].name.removesuffix('_rgb.png')}_*"
+                        + (f"\n({'; '.join(notes)})" if notes else ""))
+        print(f"capture: {', '.join(str(f) for f in files)}")
+
+    def status(self) -> str:
+        """Two lines for the controls window."""
+        state = "PLAYING" if self.playing else "PAUSED"
+        return f"{state}   captures: {self.n_captures}\n{self.message}"
+
+
 def build_window(monitors: Sequence[StreamMonitor], depth_max: float,
                  swap: Sequence[tuple[str, str]] = (),
                  ) -> tuple["matplotlib.figure.Figure", Callable[[int], list]]:
@@ -884,8 +1159,9 @@ def build_window(monitors: Sequence[StreamMonitor], depth_max: float,
     -------
     fig : matplotlib.figure.Figure
     update : callable
-        ``update(frame_index) -> []``: redraws each panel whose stream has a new frame
-        since the last call (the signature ``FuncAnimation`` expects).
+        ``update(frame_index) -> list``: updates each panel whose stream has a new frame
+        since the last call and returns their images (empty when nothing changed, so
+        the caller can skip the redraw). It doesn't draw.
     """
     import matplotlib.pyplot as plt
     from matplotlib.cm import ScalarMappable
@@ -914,6 +1190,7 @@ def build_window(monitors: Sequence[StreamMonitor], depth_max: float,
         panels.append((ax, ax.imshow(np.zeros((2, 2, 3), np.uint8)), [-1]))
 
     def update(_: int) -> list:
+        changed: list = []
         for m, (ax, im, shown) in zip(monitors, panels):
             item = m.latest()
             if item is None or item[0] == shown[0]:
@@ -928,7 +1205,8 @@ def build_window(monitors: Sequence[StreamMonitor], depth_max: float,
             ax.set_title(f"{panel_label(m.stream)}   frame {k}   "
                          f"{m.fps():.1f} fps   latency {lat * 1e3:.1f} ms",
                          fontsize=10)
-        return []
+            changed.append(im)
+        return changed
 
     return fig, update
 
@@ -964,6 +1242,12 @@ def parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str
     p.add_argument("--heatmap-top", action="store_true",
                    help="with --affordance: swap the forward color panel (top left) and the "
                         "heatmap panel below it, so the heatmap is on top")
+    p.add_argument("--controls", action="store_true",
+                   help="second window with Play / Pause / Capture for a replay started "
+                        "with --start-paused (starts paused)")
+    p.add_argument("--capture-dir", type=Path, default=Path("data/plots/stream_demo_caps"),
+                   help="where --controls' Capture saves RGB, depth and heatmap")
+    p.add_argument("--capture-tag", default="", help="file-name prefix for captures")
     p.add_argument("--navfn", action="store_true",
                    help="with --costmap: show the navigation field toward the hot cells "
                         "(src.nav.navfn) in place of the down color panel; publishes nothing")
@@ -983,10 +1267,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.navfn and "down_color" in args.streams:
         print("--navfn: not showing down_color (the navfn panel takes its place)")
         args.streams = [s for s in args.streams if s != "down_color"]
+    if args.controls and args.headless:
+        print("--controls needs a window (not --headless)", file=sys.stderr)
+        return 2
     if args.headless:
         matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from matplotlib.animation import FuncAnimation
     import rclpy
     from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
     from rclpy.node import Node
@@ -1090,6 +1376,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         node.get_logger().info(f"affordance: {up_c.base_topic} + {up_d.base_topic} "
                                f"+ {up_c.info_topic}"
                                + (f" + {ODOM_TOPIC} + {COSTMAP_TOPIC}" if args.costmap else ""))
+    capture_buf: CaptureBuffer | None = None
+    if args.controls:
+        from sensor_msgs.msg import CameraInfo
+        up_c, up_d = GLIDE_STREAMS["up_color"], GLIDE_STREAMS["up_depth"]
+        capture_buf = CaptureBuffer()
+        node.create_subscription(
+            Image, up_c.base_topic,
+            lambda msg: capture_buf.add_color(image_to_numpy(msg),
+                                              stamp_to_sec(msg.header.stamp)),
+            qos_profile_sensor_data)
+        node.create_subscription(
+            Image, up_d.base_topic,
+            lambda msg: capture_buf.add_depth(image_to_numpy(msg),
+                                              stamp_to_sec(msg.header.stamp)),
+            qos_profile_sensor_data)
+        if up_c.info_topic:
+            node.create_subscription(
+                CameraInfo, up_c.info_topic,
+                lambda msg: capture_buf.set_k(np.array(msg.k, float).reshape(3, 3)),
+                qos_profile_sensor_data)
     executor = SingleThreadedExecutor()
     executor.add_node(node)
 
@@ -1125,9 +1431,40 @@ def main(argv: Sequence[str] | None = None) -> int:
                 time.sleep(0.1)
         else:
             fig, update = build_window(monitors, args.depth_max, swap)
-            # Poll at ~30 Hz and redraw a panel only when its stream has a new frame,
-            # so each panel runs at its own camera's rate.
-            anim = FuncAnimation(fig, update, interval=33, cache_frame_data=False)
+            if args.controls:
+                def grab() -> CaptureFrame | None:
+                    fr = capture_buf.frame()
+                    if fr is not None and worker is not None:
+                        fr.heat = worker.heat_for(fr.rgb)
+                    return fr
+
+                extra = {"checkpoint": str(ckpt)} if worker is not None else {}
+                fig_c = plt.figure(figsize=(7.5, 1.9))
+                fig_c.canvas.manager.set_window_title("Glide replay controls")
+                controls = ReplayControls(
+                    node, [fig_c.add_axes((0.03 + 0.32 * i, 0.5, 0.29, 0.42))
+                           for i in range(3)],
+                    grab, args.capture_dir, args.capture_tag, extra, figure=fig)
+                txt = fig_c.text(0.03, 0.24, "", family="monospace", fontsize=8, va="center")
+
+                def show_status() -> None:
+                    if txt.get_text() != controls.status():
+                        txt.set_text(controls.status())
+                        fig_c.canvas.draw_idle()
+
+                status_timer = fig_c.canvas.new_timer(interval=250)
+                status_timer.add_callback(show_status)
+                status_timer.start()
+                # Closing either window ends the viewer.
+                for f in (fig, fig_c):
+                    f.canvas.mpl_connect("close_event", lambda _e: plt.close("all"))
+            # Poll at ~30 Hz and redraw only when a stream has a new frame, so each
+            # panel runs at its own camera's rate and a paused replay costs ~nothing.
+            # (FuncAnimation without blitting redraws the whole figure every tick:
+            # a full CPU core even with no new frames.)
+            poller = fig.canvas.new_timer(interval=33)
+            poller.add_callback(lambda: fig.canvas.draw_idle() if update(0) else None)
+            poller.start()
             if recorder is not None:
                 # Grab what was last drawn; starts once any stream has delivered.
                 rec_timer = fig.canvas.new_timer(interval=int(1000 / args.record_fps))
@@ -1137,10 +1474,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.duration is not None:
                 closer = fig.canvas.new_timer(interval=int(args.duration * 1000))
                 closer.single_shot = True
-                closer.add_callback(lambda: (anim.event_source.stop(), plt.close(fig)))
+                closer.add_callback(lambda: (poller.stop(), plt.close("all")))
                 closer.start()
             plt.show()
-            del anim
+            poller.stop()
             if args.snapshot:
                 args.snapshot.parent.mkdir(parents=True, exist_ok=True)
                 fig.savefig(args.snapshot, dpi=90)
