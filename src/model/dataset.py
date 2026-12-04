@@ -525,30 +525,61 @@ class SeatHeatmapDataset(Dataset):
 
 DEFAULT_ADE20K_PATH: Path = Path.cwd().parent.parent / "data" / "ade20k" / "ADE20K_2016_07_26"
 
+@dataclass
+class AdeDatasetItem:
+    """
+    A single observation from the ADE dataset
+
+    - has_relationship_info: True if we have an associated relationship file for the image
+    - image: (3, H', W') float32 RGB in [0, 1], padded with YOLO gray.
+    - heatmap: (H', W') float32 heatmap, 0 in the padding.
+    - valid: (H', W') bool, True on real frame pixels outside every ignored box, so
+      the loss skips padding and boxes that failed the label checks.
+    """
+    has_relationship_info: bool
+    image: torch.Tensor
+    heatmap: torch.Tensor
+    valid_box_mask: torch.Tensor
+
+
 class Ade20kDataset(Dataset):
 
-    def __init__(self, data_basepath: Path = DEFAULT_ADE20K_PATH):
+    def __init__(self, data_basepath: Path = DEFAULT_ADE20K_PATH, include_missing_rel: bool = True):
         super().__init__()
         _require_torch()
         self._data_basepath = data_basepath
+        self._include_missing_rel = include_missing_rel
         self._train_basepath = data_basepath / "images" / "training"
         self._val_basepath = data_basepath / "images" / "validation"
         self._len: int = -1
-        self._files: list[Path] = []
-        self._load_filenames()
+        self._items: list[AdeDatasetItem] = []
+        self._load()
 
 
     def __len__(self) -> int:
-        if self._len < 0:
-            self._len = len(self._files)
-
         return self._len
 
     def __getitem__(self, idx) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        img_path: Path = self._files[idx]
+        next_item = self._items[idx]
+        return (next_item.image, next_item.heatmap, next_item.valid_box_mask)
+        
 
+    def _load(self) -> None:
+        paths: list[Path] = []
+        paths.extend(list(self._train_basepath.rglob("*.jpg")))
+        paths.extend(list(self._val_basepath.rglob("*.jpg")))
+
+        for img_path in paths:
+            next_item = self._get_dataset_item(img_path)
+            if not next_item.has_relationship_info and not self._include_missing_rel:
+                continue
+
+            self._items.append(next_item)
+
+
+    def _get_dataset_item(self, img_path: Path) -> AdeDatasetItem:
         imga: npt.NDArray[np.uint8] = np.asarray(Image.open(img_path).convert("RGB")).astype(np.uint8)
-        sega: npt.NDArray[np.uint8] = self._get_seg_mask(imga, idx)
+        has_rel_file, sega = self._get_seg_mask(imga, img_path)
 
         # Images from this dataset are all over the place so we need to resize every time
         if imga[..., -1].shape != FRAME_SIZE:
@@ -564,12 +595,12 @@ class Ade20kDataset(Dataset):
 
         # Generate the valid boxes based on the positions of each unique object ID 
         # in the segmentation image
-        valida: npt.NDArray[np.bool] = np.ones(seg.shape, dtype=np.bool)
-        for obj_id in np.unique(seg):
+        valida: npt.NDArray[np.bool] = np.ones(sega.shape, dtype=np.bool)
+        for obj_id in np.unique(sega):
             if obj_id == 0:
                 continue
 
-            ys, xs = np.nonzero(seg == obj_id)
+            ys, xs = np.nonzero(sega == obj_id)
             # compute the x and y scale factor based on the ratio of the img
             # size to desired frame size
             sx, sy = FRAME_SIZE[0] / imga.shape[1], FRAME_SIZE[1] / imga.shape[0]
@@ -585,32 +616,37 @@ class Ade20kDataset(Dataset):
 
         valid = torch.from_numpy(valida).bool()
 
-        return (
+        img, seg, valid = (
             pad_to_stride(img, PAD_VALUE),
             pad_to_stride(seg, 0.0),
             pad_to_stride(valid, False)
         )
 
-    def _load_filenames(self) -> None:
-        if not self._files:
-            self._files.extend(list(self._train_basepath.rglob("*.jpg")))
-            self._files.extend(list(self._val_basepath.rglob("*.jpg")))
+        return AdeDatasetItem(
+            has_relationship_info=has_rel_file,
+            image=img,
+            heatmap=seg,
+            valid_box_mask=valid,
+        )
 
-    def _get_seg_mask(self, imga: npt.NDArray[np.uint8], img_idx) -> npt.NDArray[np.uint8]:
+    def _get_seg_mask(self, imga: npt.NDArray[np.uint8], img_path: Path) -> tuple[bool, npt.NDArray[np.uint8]]:
         """
         Inputs:
         ---------
         imga: (H, W, C) array of the RGB image
+
+        Returns:
+        ----------
+        Tuple of "has relationship file", segment mask (H, W)
+        If an image does not have a relationship file, the segment mask is all 0
         """
-        
-        imgpath = self._files[img_idx]
 
         # The relationship file contains the marker for all values in the seg
         # mask that are sittable
-        relpath: Path = imgpath.parent / f"{imgpath.stem}_relationship.txt"
+        relpath: Path = img_path.parent / f"{img_path.stem}_relationship.txt"
 
         if not relpath.exists():
-            return np.zeros(imga.shape[:2], dtype=np.uint8)
+            return False, np.zeros(imga.shape[:2], dtype=np.uint8)
         
         sittable_classes: list[int] = []
         with open(relpath, "r") as rf:
@@ -621,10 +657,12 @@ class Ade20kDataset(Dataset):
 
         # Now we create a mask by setting all the sittable cells in the segment
         # image to 1, 0 otherwise
-        segpath = imgpath.parent / f"{imgpath.stem}_seg.png"
+        segpath = img_path.parent / f"{img_path.stem}_seg.png"
         # Technically already RGB but converting just to be safe
         seg = np.asarray(Image.open(segpath).convert("RGB")).astype(int)
-        return np.isin(seg, sittable_classes).astype(np.uint8)
+        # (H, W, C) -> (H, W) on channel 3
+        seg = seg[..., 2]
+        return True, np.isin(seg, sittable_classes).astype(np.uint8)
 
 
 
@@ -651,4 +689,4 @@ if __name__ == "__main__":
     #           f"{sum(not x.seats for x in part)} empty")
 
     ds = Ade20kDataset()
-    print(ds[0])
+    print(f"Loaded {len(ds)} items")
