@@ -36,6 +36,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import numpy.typing as npt
 from PIL import Image
 
 # Torch is only needed by pad_to_stride and SeatHeatmapDataset (training). The label code
@@ -521,20 +522,133 @@ class SeatHeatmapDataset(Dataset):
                 pad_to_stride(valid, False))
 
 
+
+DEFAULT_ADE20K_PATH: Path = Path.cwd().parent.parent / "data" / "ade20k" / "ADE20K_2016_07_26"
+
+class Ade20kDataset(Dataset):
+
+    def __init__(self, data_basepath: Path = DEFAULT_ADE20K_PATH):
+        super().__init__()
+        _require_torch()
+        self._data_basepath = data_basepath
+        self._train_basepath = data_basepath / "images" / "training"
+        self._val_basepath = data_basepath / "images" / "validation"
+        self._len: int = -1
+        self._files: list[Path] = []
+        self._load_filenames()
+
+
+    def __len__(self) -> int:
+        if self._len < 0:
+            self._len = len(self._files)
+
+        return self._len
+
+    def __getitem__(self, idx) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        img_path: Path = self._files[idx]
+
+        imga: npt.NDArray[np.uint8] = np.asarray(Image.open(img_path).convert("RGB")).astype(np.uint8)
+        sega: npt.NDArray[np.uint8] = self._get_seg_mask(imga, idx)
+
+        # Images from this dataset are all over the place so we need to resize every time
+        if imga[..., -1].shape != FRAME_SIZE:
+            imga = cv2.resize(imga, FRAME_SIZE, interpolation=cv2.INTER_LINEAR)
+            sega = cv2.resize(sega, FRAME_SIZE, interpolation=cv2.INTER_NEAREST)
+
+
+        # Get image and create tensor of shape (C=3, H, W)
+        img: torch.Tensor = torch.from_numpy(imga).permute(2, 0, 1).float() / 255
+
+        # Get the heatmask and create tensor of shape (H, W)
+        seg: torch.Tensor = torch.from_numpy(sega).float()
+
+        # Generate the valid boxes based on the positions of each unique object ID 
+        # in the segmentation image
+        valida: npt.NDArray[np.bool] = np.ones(seg.shape, dtype=np.bool)
+        for obj_id in np.unique(seg):
+            if obj_id == 0:
+                continue
+
+            ys, xs = np.nonzero(seg == obj_id)
+            # compute the x and y scale factor based on the ratio of the img
+            # size to desired frame size
+            sx, sy = FRAME_SIZE[0] / imga.shape[1], FRAME_SIZE[1] / imga.shape[0]
+            # The + 1 makes the box's far edge exclusive, useful for slicing
+            # and pixel math
+            x0, y0, x1, y1 = (
+                int(sx * xs.min()), 
+                int(sy * ys.min()), 
+                int(sx * xs.max()) + 1, 
+                int(sy * ys.max()) + 1
+            )
+            valid[y0:y1, x0:x1] = False
+
+        valid = torch.from_numpy(valida).bool()
+
+        return (
+            pad_to_stride(img, PAD_VALUE),
+            pad_to_stride(seg, 0.0),
+            pad_to_stride(valid, False)
+        )
+
+    def _load_filenames(self) -> None:
+        if not self._files:
+            self._files.extend(list(self._train_basepath.rglob("*.jpg")))
+            self._files.extend(list(self._val_basepath.rglob("*.jpg")))
+
+    def _get_seg_mask(self, imga: npt.NDArray[np.uint8], img_idx) -> npt.NDArray[np.uint8]:
+        """
+        Inputs:
+        ---------
+        imga: (H, W, C) array of the RGB image
+        """
+        
+        imgpath = self._files[img_idx]
+
+        # The relationship file contains the marker for all values in the seg
+        # mask that are sittable
+        relpath: Path = imgpath.parent / f"{imgpath.stem}_relationship.txt"
+
+        if not relpath.exists():
+            return np.zeros(imga.shape[:2], dtype=np.uint8)
+        
+        sittable_classes: list[int] = []
+        with open(relpath, "r") as rf:
+            sittable_classes.extend(
+                [int(l.split('#')[0]) for l in str(rf.read()).split("\n")
+                    if l.strip() and l.split('#')[1].strip() == '6']
+            )
+
+        # Now we create a mask by setting all the sittable cells in the segment
+        # image to 1, 0 otherwise
+        segpath = imgpath.parent / f"{imgpath.stem}_seg.png"
+        # Technically already RGB but converting just to be safe
+        seg = np.asarray(Image.open(segpath).convert("RGB")).astype(int)
+        return np.isin(seg, sittable_classes).astype(np.uint8)
+
+
+
+
+
+
+
 if __name__ == "__main__":
-    kept, dropped = load_sources(camera="up")
-    train, val = split_by_recording(kept)
-    print(f"usable up-camera frames: {len(kept)} ({sum(bool(x.seats) for x in kept)} with "
-          f"seats); dropped: {dict(dropped)}")
-    print(f"seat boxes: {sum(len(x.seats) for x in kept)} kept "
-          f"{dict(Counter(s.label for x in kept for s in x.seats))}; "
-          f"{sum(len(x.ignored) for x in kept)} ignored "
-          f"{dict(Counter(s.label for x in kept for s in x.ignored))}")
-    for rec, n in sorted(Counter(x.recording for x in kept).items()):
-        part = [x for x in kept if x.recording == rec]
-        print(f"  {rec:48s} {n:5d} frames  {sum(len(x.seats) for x in part):5d} seats  "
-              f"{sum(len(x.ignored) for x in part):4d} ignored  "
-              f"{sum(not x.seats for x in part):4d} empty")
-    for name, part in (("train", train), ("val", val)):
-        print(f"{name}: {len(part)} frames, {sum(len(x.seats) for x in part)} seats, "
-              f"{sum(not x.seats for x in part)} empty")
+    # kept, dropped = load_sources(camera="up")
+    # train, val = split_by_recording(kept)
+    # print(f"usable up-camera frames: {len(kept)} ({sum(bool(x.seats) for x in kept)} with "
+    #       f"seats); dropped: {dict(dropped)}")
+    # print(f"seat boxes: {sum(len(x.seats) for x in kept)} kept "
+    #       f"{dict(Counter(s.label for x in kept for s in x.seats))}; "
+    #       f"{sum(len(x.ignored) for x in kept)} ignored "
+    #       f"{dict(Counter(s.label for x in kept for s in x.ignored))}")
+    # for rec, n in sorted(Counter(x.recording for x in kept).items()):
+    #     part = [x for x in kept if x.recording == rec]
+    #     print(f"  {rec:48s} {n:5d} frames  {sum(len(x.seats) for x in part):5d} seats  "
+    #           f"{sum(len(x.ignored) for x in part):4d} ignored  "
+    #           f"{sum(not x.seats for x in part):4d} empty")
+    # for name, part in (("train", train), ("val", val)):
+    #     print(f"{name}: {len(part)} frames, {sum(len(x.seats) for x in part)} seats, "
+    #           f"{sum(not x.seats for x in part)} empty")
+
+    ds = Ade20kDataset()
+    print(ds[0])
