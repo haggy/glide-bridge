@@ -11,12 +11,12 @@ hand-written.
 <!-- best_model.py: begin -->
 ## Best affordance model
 
-- **Run:** `2026-11-28_with_1125`
-- **Checkpoint:** `data/runs/2026-11-28_with_1125/best.pt` (32 MB), epoch 24 of 34
-- **Metrics at that epoch:** loss vs zero baseline 0.48 (eval_loss 0.0033 / 0.0070), peak hit 0.94, warm IoU 0.20, empty peak 0.13
-- **Notes:** Retrained with the 2026-11-25 nav-mode bags added to the training data. The model behind the stream demo and `data/nav/dev_samples/1`.
-- **Drive:** [models/2026-11-28_with_1125](https://drive.google.com/drive/folders/1_-6oGBfI4jOfcJtia0xacmnDMgj_VP_9)
-- **Uploaded:** 2026-12-02, sha256 `987717b11432
+- **Run:** `2026-12-03_with_1126_yoloweight`
+- **Checkpoint:** `data/runs/2026-12-03_with_1126_yoloweight/best.pt` (32 MB), epoch 30 of 40
+- **Metrics at that epoch:** loss vs zero baseline 0.49 (eval_loss 0.0038 / 0.0077), peak hit 0.92, warm IoU 0.25, empty peak 0.15
+- **Notes:** Retrained with the seven 2026-11-26 bags added (wooden wall benches, steel pillar benches, lab) and per-label YOLO weights in the label filter (chair 0.8, bench 0.5; issue tracker PP-10): 411 bench boxes in training vs 135. Same held-out validation as `2026-11-28_with_1125` scores about even (peak hit 0.92 vs 0.94, warm IoU 0.27 vs 0.20 on the old labels), but it finds the wooden and steel benches the old model missed (checked by hand on the 11-26 bags). Ranked second by loss only because the validation labels differ.
+- **Drive:** [models/2026-12-03_with_1126_yoloweight](https://drive.google.com/drive/folders/1eWTgPKqCR3p1-MOZSZBBAvvJxesadvQi)
+- **Uploaded:** 2026-12-03, sha256 `fa4485ee763e`
 
 Use it with `AFFORDANCE_CKPT=data/runs/<run>/best.pt ./demos/stream_demo.sh ...` or `--affordance data/runs/<run>/best.pt`; without one, the viewer loads the newest `best.pt`, which may not be this one.
 
@@ -28,8 +28,8 @@ Scored at each run's lowest `eval_loss` epoch (the saved `best.pt`). Loss vs zer
 
 | Run | Best epoch | Loss vs zero | Peak hit | Warm IoU | Empty peak | best.pt |
 |---|---:|---:|---:|---:|---:|---:|
-| **`2026-11-28_with_1125`** | 24 / 34 | 0.48 | 0.94 | 0.20 | 0.13 | 32 MB |
-| `2026-12-03_with_1126_yoloweight` | 30 / 40 | 0.49 | 0.92 | 0.25 | 0.15 | 32 MB |
+| `2026-11-28_with_1125` | 24 / 34 | 0.48 | 0.94 | 0.20 | 0.13 | 32 MB |
+| **`2026-12-03_with_1126_yoloweight`** | 30 / 40 | 0.49 | 0.92 | 0.25 | 0.15 | 32 MB |
 | `train_only_1` | 37 / 40 | 0.55 | 0.89 | 0.06 | — | 11 MB |
 | `2026-11-27_14-15-25` | 33 / 43 | 0.56 | 0.91 | 0.20 | 0.13 | 32 MB |
 | `2026-11-26_fold2_val1121_lr_3e-4` | 18 / 19 | 0.60 | 0.86 | 0.02 | 0.27 | 11 MB |
