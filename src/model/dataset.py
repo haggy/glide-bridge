@@ -552,7 +552,7 @@ class Ade20kDataset(Dataset):
         self._train_basepath = data_basepath / "images" / "training"
         self._val_basepath = data_basepath / "images" / "validation"
         self._len: int = -1
-        self._items: list[AdeDatasetItem] = []
+        self._img_files: list[Path] = []
         self._load()
 
 
@@ -560,21 +560,23 @@ class Ade20kDataset(Dataset):
         return self._len
 
     def __getitem__(self, idx) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        next_item = self._items[idx]
+        next_item = self._get_dataset_item(self._img_files[idx])
         return (next_item.image, next_item.heatmap, next_item.valid_box_mask)
         
 
     def _load(self) -> None:
-        paths: list[Path] = []
-        paths.extend(list(self._train_basepath.rglob("*.jpg")))
-        paths.extend(list(self._val_basepath.rglob("*.jpg")))
+        all_paths: list[Path] = []
+        all_paths.extend(list(self._train_basepath.rglob("*.jpg")))
+        all_paths.extend(list(self._val_basepath.rglob("*.jpg")))
 
-        for img_path in paths:
-            next_item = self._get_dataset_item(img_path)
-            if not next_item.has_relationship_info and not self._include_missing_rel:
+        for img_path in all_paths:
+            has_rel: bool = self._get_rel_for_image(img_path) is not None
+            if not has_rel and not self._include_missing_rel:
                 continue
 
-            self._items.append(next_item)
+            self._img_files.append(img_path)
+
+        self._len = len(self._img_files)
 
 
     def _get_dataset_item(self, img_path: Path) -> AdeDatasetItem:
@@ -629,6 +631,15 @@ class Ade20kDataset(Dataset):
             valid_box_mask=valid,
         )
 
+    def _get_rel_for_image(self, img_path: Path) -> Path | None:
+        """
+        The relationship file contains the marker for all values in the seg
+        mask that are sittable (among other things)
+        """
+        relpath: Path = img_path.parent / f"{img_path.stem}_relationship.txt"
+        return relpath if relpath.exists() else None
+
+
     def _get_seg_mask(self, imga: npt.NDArray[np.uint8], img_path: Path) -> tuple[bool, npt.NDArray[np.uint8]]:
         """
         Inputs:
@@ -640,12 +651,8 @@ class Ade20kDataset(Dataset):
         Tuple of "has relationship file", segment mask (H, W)
         If an image does not have a relationship file, the segment mask is all 0
         """
-
-        # The relationship file contains the marker for all values in the seg
-        # mask that are sittable
-        relpath: Path = img_path.parent / f"{img_path.stem}_relationship.txt"
-
-        if not relpath.exists():
+        relpath = self._get_rel_for_image(img_path)
+        if not relpath:
             return False, np.zeros(imga.shape[:2], dtype=np.uint8)
         
         sittable_classes: list[int] = []
@@ -688,5 +695,5 @@ if __name__ == "__main__":
     #     print(f"{name}: {len(part)} frames, {sum(len(x.seats) for x in part)} seats, "
     #           f"{sum(not x.seats for x in part)} empty")
 
-    ds = Ade20kDataset()
+    ds = Ade20kDataset(include_missing_rel=False)
     print(f"Loaded {len(ds)} items")
