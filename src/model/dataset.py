@@ -595,28 +595,9 @@ class Ade20kDataset(Dataset):
         # Get the heatmask and create tensor of shape (H, W)
         seg: torch.Tensor = torch.from_numpy(sega).float()
 
-        # Generate the valid boxes based on the positions of each unique object ID 
-        # in the segmentation image
-        valida: npt.NDArray[np.bool] = np.ones(sega.shape, dtype=np.bool)
-        for obj_id in np.unique(sega):
-            if obj_id == 0:
-                continue
-
-            ys, xs = np.nonzero(sega == obj_id)
-            # compute the x and y scale factor based on the ratio of the img
-            # size to desired frame size
-            sx, sy = FRAME_SIZE[0] / imga.shape[1], FRAME_SIZE[1] / imga.shape[0]
-            # The + 1 makes the box's far edge exclusive, useful for slicing
-            # and pixel math
-            x0, y0, x1, y1 = (
-                int(sx * xs.min()), 
-                int(sy * ys.min()), 
-                int(sx * xs.max()) + 1, 
-                int(sy * ys.max()) + 1
-            )
-            valida[y0:y1, x0:x1] = False
-
-        valid = torch.from_numpy(valida).bool()
+        # The valid boxes are unused in the ADE dataset so we just return 
+        # true for all to signify all valid
+        valid = torch.ones(seg.shape).bool()
 
         img, seg, valid = (
             pad_to_stride(img, PAD_VALUE),
