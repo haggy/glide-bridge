@@ -581,7 +581,7 @@ class Ade20kDataset(Dataset):
                 int(sx * xs.max()) + 1, 
                 int(sy * ys.max()) + 1
             )
-            valid[y0:y1, x0:x1] = False
+            valida[y0:y1, x0:x1] = False
 
         valid = torch.from_numpy(valida).bool()
 
