@@ -98,6 +98,10 @@ SOURCES: tuple[LabelSource, ...] = (
     # classroom, hallways), up camera. Frames logged < 0.1 s apart share a file name, so
     # only one of each such pair was kept (1131 of 1620 frames).
     LabelSource(MODEL_TESTS / "data/frames_1125_up", MODEL_TESTS / "outputs/autolabel/bag_1125_up"),
+    # The seven 11-26 bags, up camera: lab diff-drive test (03-56-45), built-in wooden
+    # wall benches in a lobby/hall (06-55 to 06-58), curved steel pillar benches by an
+    # entrance (07-05, 07-06). Same 0.1 s name collisions: 820 of 1123 frames.
+    LabelSource(MODEL_TESTS / "data/frames_1126_up", MODEL_TESTS / "outputs/autolabel/bag_1126_up"),
 )
 # 11-22: a building the training data never saw. 11-25 23-29-23: a classroom full of
 # chairs, from the same session as the other 11-25 training bags.
@@ -116,8 +120,22 @@ SEAT_LABELS: frozenset[str] = frozenset(
     {"chair", "sofa", "couch", "armchair", "stool", "bench", "steps", "stairs"})
 # Kinds COCO has no class for: YOLO can't confirm them, so their score is p_sit alone.
 QWEN_ONLY_LABELS: frozenset[str] = frozenset({"stool", "steps", "stairs"})
-# Keep a seat box if mean(p_sit, YOLO conf) >= this; see combined_score().
+# Keep a seat box if the weighted mean of p_sit and YOLO conf is >= this; see
+# combined_score().
 COMBINED_MIN: float = 0.5
+# Weight of the YOLO confidence against Qwen's p_sit (weight 1) per label; others use
+# YOLO_WEIGHT_DEFAULT. 2026-12-03 sweep over w = 1, 0.8, 0.5, 0.2 (issue tracker PP-10,
+# sheets in data/plots/label_review/yolo_weight_new_*.png): chairs added at 0.8 are
+# ~80% real, at 0.5 ~45%; benches added at 0.5 ~70% real, since COCO "bench" misses
+# built-in wall benches. Below 0.5 mostly junk: p_sit is per frame, not per box.
+YOLO_WEIGHT: dict[str, float] = {"chair": 0.8, "bench": 0.5}
+YOLO_WEIGHT_DEFAULT: float = 0.8
+# Stretches checked by eye and left out of training (frames and all their boxes):
+# (recording, t_from_s, t_to_s, why).
+EXCLUDE_RANGES: tuple[tuple[str, float, float, str], ...] = (
+    ("rosbag2_alpha_033_2026-11-26_03-56-45", 96.5, 1e9,
+     "parked under a desk: Qwen boxes the desk panel and a chair base as chairs"),
+)
 # Flagged as a regular row but checked by hand and kept.
 ROW_FLAG_KEEP: frozenset[str] = frozenset({"down_t50.7", "up_t18.5", "up_t18.7"})
 
@@ -238,14 +256,16 @@ def combined_score(label: FrameLabel, seat: Seat) -> float:
 
     Notes
     -----
-    ``score = (p_sit + yolo_conf) / 2``, with ``p_sit`` Qwen's frame-level gate
-    probability (Qwen gives no per-box score) and ``yolo_conf`` the confidence of
-    the best-overlapping COCO chair/couch/bench detection (IoU >= 0.3, else 0). For
+    ``score = (p_sit + w * yolo_conf) / (1 + w)``, with ``p_sit`` Qwen's frame-level
+    gate probability (Qwen gives no per-box score), ``yolo_conf`` the confidence of
+    the best-overlapping COCO chair/couch/bench detection (IoU >= 0.3, else 0) and
+    ``w`` = :data:`YOLO_WEIGHT` for the box's label (``w = 1`` is the plain mean). For
     kinds COCO has no class for (:data:`QWEN_ONLY_LABELS`), ``score = p_sit``.
     """
     if seat.label in QWEN_ONLY_LABELS:
         return label.p_sit
-    return (label.p_sit + seat.yolo_conf) / 2
+    w = YOLO_WEIGHT.get(seat.label, YOLO_WEIGHT_DEFAULT)
+    return (label.p_sit + w * seat.yolo_conf) / (1 + w)
 
 
 def split_seats(label: FrameLabel) -> FrameLabel:
@@ -272,7 +292,8 @@ def exclusion_reasons(label: FrameLabel, row_flagged: set[str]) -> list[str]:
     Returns
     -------
     list[str]
-        Any of ``error``, ``borderline``, ``row``, ``cap``, ``duplicate``.
+        Any of ``error``, ``excluded`` (:data:`EXCLUDE_RANGES`), ``borderline``, ``row``,
+        ``cap``, ``duplicate``.
 
     Notes
     -----
@@ -284,6 +305,8 @@ def exclusion_reasons(label: FrameLabel, row_flagged: set[str]) -> list[str]:
     why: list[str] = []
     if label.error:
         why.append("error")
+    if any(label.recording == rec and lo <= label.t < hi for rec, lo, hi, _ in EXCLUDE_RANGES):
+        why.append("excluded")
     if not s and GATE_BORDERLINE[0] <= label.p_sit < GATE_BORDERLINE[1]:
         why.append("borderline")
     if label.image in row_flagged and label.key not in ROW_FLAG_KEEP:

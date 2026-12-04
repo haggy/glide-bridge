@@ -16,6 +16,7 @@ Examples
     python -m glide_bridge.ros.replay data/bags/bag.mcap            # up + down color
     python -m glide_bridge.ros.replay data/bags/bag.mcap --loop --rate 6
     python -m glide_bridge.ros.replay data/bags/bag.mcap --streams up_color up_depth
+    python -m glide_bridge.ros.replay data/bags/bag.mcap --extra-topics /tf /tf_static
 
 Published (per stream, names from ``glide_bridge.topics.PRESETS["glide"]``)
 -------------------------------------------------------------------------
@@ -33,6 +34,11 @@ Published (per stream, names from ``glide_bridge.topics.PRESETS["glide"]``)
     ``--synthetic-costmap`` the recorded one is replaced by the stand-in from
     :mod:`src.nav.synthetic_costmap` (``data/synthetic/<bag>/costmaps.npz``), published
     when its depth frame was captured.
+``--extra-topics`` : as recorded
+    Any other recorded topics (e.g. ``/tf``, ``/tf_static``, ``/imu``), with their
+    recorded types, reliable QoS (``/tf_static`` also transient local, like a static
+    broadcaster). ``/tf`` transforms are restamped one by one; ``/tf_static`` keeps its
+    stamps.
 
 Stamps
 ------
@@ -61,7 +67,8 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.publisher import Publisher
-from rclpy.qos import QoSProfile, qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rosidl_runtime_py.utilities import get_message
 from builtin_interfaces.msg import Time
 from nav_msgs.msg import OccupancyGrid, Odometry
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image
@@ -75,6 +82,7 @@ from .mcap_source import BagMessage, RecordedStream, find_recorded, iter_bag
 ODOM_TOPIC: str = "/odom"
 COSTMAP_TOPIC: str = "/local_costmap/costmap"
 SYNTHETIC_DIR: Path = Path("data/synthetic")
+TF_STATIC_TOPIC: str = "/tf_static"
 
 
 def synthetic_costmaps(folder: Path) -> Iterator[BagMessage]:
@@ -130,6 +138,9 @@ class McapCameraReplay(Node):
     synthetic : Path, optional
         Synthetic costmap folder; its messages go out on :data:`COSTMAP_TOPIC`
         (don't also pass :data:`COSTMAP_TOPIC` in ``nav_topics``).
+    extra_topics : dict[str, str], optional
+        More recorded topics to republish as recorded: topic -> type name
+        (``tf2_msgs/msg/TFMessage``). See the module's ``--extra-topics`` entry.
 
     Notes
     -----
@@ -146,7 +157,8 @@ class McapCameraReplay(Node):
 
     def __init__(self, bag: Path, streams: list[RecordedStream], rate: float = 1.0,
                  restamp: bool = True, nav_topics: Sequence[str] = (),
-                 synthetic: Path | None = None) -> None:
+                 synthetic: Path | None = None,
+                 extra_topics: dict[str, str] | None = None) -> None:
         super().__init__("mcap_camera_replay")
         self.bag, self.streams, self.rate, self.restamp = bag, streams, rate, restamp
         self.synthetic = synthetic
@@ -159,6 +171,13 @@ class McapCameraReplay(Node):
                                                          QoSProfile(depth=5))
             self.get_logger().info(f"{topic}: " + (f"synthetic ({synthetic})"
                                    if topic == COSTMAP_TOPIC and synthetic else "as recorded"))
+        latched = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.extra_pubs: dict[str, Publisher] = {}
+        for topic, type_name in (extra_topics or {}).items():
+            qos = latched if topic == TF_STATIC_TOPIC else QoSProfile(depth=10)
+            self.extra_pubs[topic] = self.create_publisher(get_message(type_name), topic, qos)
+            self.get_logger().info(f"{topic}: as recorded [{type_name}]")
         # recorded topic -> (stream, image publisher, info publisher or None)
         self.routes: dict[str, tuple[RecordedStream, Publisher, Publisher | None]] = {}
         self.info_of: dict[str, RecordedStream] = {}      # recorded info topic -> stream
@@ -177,6 +196,7 @@ class McapCameraReplay(Node):
                 + (f" + {rs.stream.info_topic}" if info_pub else " (no CameraInfo)"))
         self.published: dict[str, int] = {rs.stream.name: 0 for rs in streams}
         self.published.update({t: 0 for t in self.nav_pubs})
+        self.published.update({t: 0 for t in self.extra_pubs})
         self.max_lag_s = 0.0
         self.get_logger().info(f"{bag.name} at {rate}x real time")
 
@@ -189,7 +209,7 @@ class McapCameraReplay(Node):
             Image messages published in this pass (stops early on ROS shutdown).
         """
         recorded_nav = [t for t in self.nav_pubs if not (t == COSTMAP_TOPIC and self.synthetic)]
-        topics = list(self.routes) + list(self.info_of) + recorded_nav
+        topics = list(self.routes) + list(self.info_of) + recorded_nav + list(self.extra_pubs)
         messages: Iterator[BagMessage] = iter_bag(self.bag, topics)
         if self.synthetic is not None:
             messages = heapq.merge(messages, synthetic_costmaps(self.synthetic),
@@ -213,6 +233,15 @@ class McapCameraReplay(Node):
             else:
                 self.max_lag_s = max(self.max_lag_s, -delay)
 
+            if bm.topic in self.extra_pubs:
+                if self.restamp and bm.topic != TF_STATIC_TOPIC:
+                    if hasattr(bm.msg, "header"):
+                        self._restamp(bm.msg.header, bm.log_time_ns)
+                    for tr in getattr(bm.msg, "transforms", ()):      # tf2_msgs/TFMessage
+                        self._restamp(tr.header, bm.log_time_ns)
+                self.extra_pubs[bm.topic].publish(bm.msg)
+                self.published[bm.topic] += 1
+                continue
             if bm.topic in self.nav_pubs:
                 if self.restamp:
                     self._restamp(bm.msg.header, bm.log_time_ns)
@@ -275,6 +304,8 @@ def parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str
     p.add_argument("--synthetic-costmap", nargs="?", const="auto", default=None,
                    metavar="DIR", help=f"publish the synthetic costmap on {COSTMAP_TOPIC} "
                    f"instead of the recorded one; DIR defaults to {SYNTHETIC_DIR}/<bag>")
+    p.add_argument("--extra-topics", nargs="+", default=[], metavar="TOPIC",
+                   help="more recorded topics to republish as recorded, e.g. /tf /tf_static")
     return p.parse_known_args(argv)
 
 
@@ -312,9 +343,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         nav_topics = [t for t in (ODOM_TOPIC, COSTMAP_TOPIC)
                       if t in recorded and not (t == COSTMAP_TOPIC and synthetic)]
 
+    extra: dict[str, str] = {}
+    if args.extra_topics:
+        recorded_types = list_topics(args.bag)
+        for topic in args.extra_topics:
+            if topic not in recorded_types:
+                print(f"warning: {topic} not in {args.bag.name}; skipping", file=sys.stderr)
+            elif topic in (ODOM_TOPIC, COSTMAP_TOPIC) or any(
+                    topic in (rs.image_topic, rs.info_topic) for rs in streams):
+                print(f"warning: {topic} is already replayed; ignoring it in --extra-topics",
+                      file=sys.stderr)
+            else:
+                extra[topic] = recorded_types[topic][0]
+
     rclpy.init(args=["replay", *ros_args])
     node = McapCameraReplay(args.bag, streams, args.rate, restamp=not args.keep_stamps,
-                            nav_topics=nav_topics, synthetic=synthetic)
+                            nav_topics=nav_topics, synthetic=synthetic, extra_topics=extra)
     # Give subscribers a moment to discover the publishers so frame 0 isn't lost.
     time.sleep(0.5)
     try:
