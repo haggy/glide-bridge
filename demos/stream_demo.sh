@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Replay a bag onto the Glide topics and watch them in a matplotlib window:
-#   row 1: forward (up) color | navigation field toward the hot cells (src.nav.navfn):
-#          cost-to-goal, downhill arrows, lookahead path + desired heading (blue), and
-#          the angular.z it would send (nothing is published)
-#   row 2: up color + predicted sittability heatmap | its bird's-eye view (from up depth)
+#   row 1: up color + predicted sittability heatmap | navigation field toward the hot
+#          cells (src.nav.navfn): cost-to-goal, downhill arrows, lookahead path +
+#          desired heading (blue), and the angular.z it would send (nothing is published)
+#   row 2: forward (up) color, raw | the heatmap's bird's-eye view (from up depth)
 #   row 3: /local_costmap/costmap | the same costmap with the BEV's hot cells (cyan),
 #          both with the robot at the /odom pose (src.model.bev.bev2costmap)
 # Each panel updates at its own topic's rate. Depth is replayed (the BEV needs it) but
@@ -47,7 +47,8 @@ for ((i = 0; i < ${#args[@]}; i++)); do
 done
 # The viewer shows color only unless --streams says otherwise; the replay still sends
 # its default streams (color + depth) for the BEV.
-# With the affordance rows, the navfn panel takes the down color panel's place.
+# With the affordance rows, the navfn panel takes the down color panel's place and the
+# heatmap swaps with the raw color panel (heatmap on top).
 if [[ "${AFFORDANCE:-1}" != 0 ]]; then
     VIEWER_ARGS=(--streams up_color)
 else
@@ -55,7 +56,8 @@ else
 fi
 ((${#STREAMS[@]})) && VIEWER_ARGS=(--streams "${STREAMS[@]}")
 if [[ "${AFFORDANCE:-1}" != 0 ]]; then
-    VIEWER_ARGS+=(--affordance ${AFFORDANCE_CKPT:+"$AFFORDANCE_CKPT"} --costmap --navfn)
+    VIEWER_ARGS+=(--affordance ${AFFORDANCE_CKPT:+"$AFFORDANCE_CKPT"} --costmap --navfn
+                  --heatmap-top)
 fi
 
 python -m glide_bridge.ros.replay "$BAG" --loop "$@" &

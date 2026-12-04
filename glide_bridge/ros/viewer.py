@@ -16,6 +16,7 @@ With ``--navfn`` as well, the down color panel (row 1, right) is replaced by the
 navigation field toward those hot cells (:mod:`src.nav.navfn`, as panel 3 of
 ``demos/navfn_demo.py``): cost-to-goal, downhill arrows, the lookahead path and desired
 heading (blue) and the ``angular.z`` the planner would send. Nothing is published.
+``--heatmap-top`` swaps the forward color panel and the heatmap panel below it.
 Each panel updates
 independently whenever its own topic delivers a frame. This
 is the consumer end of the pipeline and the visual check for it: if each panel shows
@@ -35,6 +36,7 @@ Examples
     python -m glide_bridge.ros.viewer --affordance data/runs/RUN/best.pt
     python -m glide_bridge.ros.viewer --affordance --costmap   # + costmap row (needs /odom)
     python -m glide_bridge.ros.viewer --streams up_color --affordance --costmap --navfn
+    python -m glide_bridge.ros.viewer --streams up_color --affordance --costmap --navfn --heatmap-top
     python -m glide_bridge.ros.viewer --record data/videos/window.mp4   # also save video
     python -m glide_bridge.ros.viewer --headless --record out.mp4       # offscreen video
 
@@ -864,6 +866,7 @@ class AffordanceProcess:
 
 
 def build_window(monitors: Sequence[StreamMonitor], depth_max: float,
+                 swap: Sequence[tuple[str, str]] = (),
                  ) -> tuple["matplotlib.figure.Figure", Callable[[int], list]]:
     """Make the viewer figure and the function that refreshes its panels.
 
@@ -873,6 +876,9 @@ def build_window(monitors: Sequence[StreamMonitor], depth_max: float,
         One panel each, placed by :func:`grid_layout`.
     depth_max : float
         Depth colour range, m.
+    swap : sequence of (str, str)
+        Pairs of stream names whose panels trade places after :func:`grid_layout`
+        (pairs with a stream that isn't shown are ignored).
 
     Returns
     -------
@@ -886,6 +892,9 @@ def build_window(monitors: Sequence[StreamMonitor], depth_max: float,
     from matplotlib.colors import Normalize
 
     cells, n_rows, n_cols = grid_layout([m.stream for m in monitors])
+    for a, b in swap:
+        if a in cells and b in cells:
+            cells[a], cells[b] = cells[b], cells[a]
     fig, axes = plt.subplots(n_rows, n_cols, figsize=(6.4 * n_cols, 4.0 * n_rows),
                              squeeze=False, layout="constrained")
     fig.canvas.manager.set_window_title("Glide camera streams")
@@ -952,6 +961,9 @@ def parse_args(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str
     p.add_argument("--costmap", action="store_true",
                    help="with --affordance: add a row with /local_costmap/costmap (left) "
                         "and it with the BEV's hot cells marked (right); needs /odom")
+    p.add_argument("--heatmap-top", action="store_true",
+                   help="with --affordance: swap the forward color panel (top left) and the "
+                        "heatmap panel below it, so the heatmap is on top")
     p.add_argument("--navfn", action="store_true",
                    help="with --costmap: show the navigation field toward the hot cells "
                         "(src.nav.navfn) in place of the down color panel; publishes nothing")
@@ -1091,11 +1103,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     spin_thread.start()
     t_start = time.time()
 
+    swap: list[tuple[str, str]] = [("up_color", "up_heatmap")] if args.heatmap_top else []
     recorder = VideoRecorder(args.record, args.record_fps) if args.record else None
     try:
         if args.headless and recorder is not None:
             # Offscreen: refresh, draw and grab on our own clock.
-            fig, update = build_window(monitors, args.depth_max)
+            fig, update = build_window(monitors, args.depth_max, swap)
             started = False
             while rclpy.ok() and (args.duration is None
                                   or time.time() - t_start < args.duration):
@@ -1111,7 +1124,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                   or time.time() - t_start < args.duration):
                 time.sleep(0.1)
         else:
-            fig, update = build_window(monitors, args.depth_max)
+            fig, update = build_window(monitors, args.depth_max, swap)
             # Poll at ~30 Hz and redraw a panel only when its stream has a new frame,
             # so each panel runs at its own camera's rate.
             anim = FuncAnimation(fig, update, interval=33, cache_frame_data=False)
