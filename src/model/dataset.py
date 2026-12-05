@@ -28,8 +28,12 @@ Summarize the sources and the up-camera split::
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
+import multiprocessing as mp
+import os
 import re
+import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -144,6 +148,11 @@ _NAME = re.compile(r"^(?P<rec>.+)_(?P<camera>up|down)_t(?P<t>\d+(?:\.\d+)?)\.png
 
 # ADE Dataset Constants
 DEFAULT_ADE20K_PATH: Path = Path(__file__).resolve().parents[2] / "data" / "ade20k" / "ADE20K_2016_07_26"
+# Preprocessed ADE samples (see Ade20kDataset): <data_basepath>/../cache/<key>/. The key hashes
+# FRAME_SIZE, the ADE_SEAT_CLASSES ids, the file list and this version, so changing any of
+# those builds a new cache. Bump the version after any other change to how images or targets
+# are made (e.g. _postprocess_seg_mask), or delete the old cache folder.
+ADE_CACHE_VERSION: int = 1
 # The ADE dataset includes "floor" and "ground" as sittable which dilutes the model's learned
 # actual seating so we whitelist the known desirable seating from the data
 # ADE20K class id -> name for the classes that count as seats. Ids are 1-based, as decoded
@@ -583,8 +592,42 @@ class AdeDatasetItem:
 
 
 class Ade20kDataset(Dataset):
+    """ADE20K images with ADE-Affordance seat targets, as ``(image, target, valid)``.
 
-    def __init__(self, data_basepath: Path = DEFAULT_ADE20K_PATH, include_missing_rel: bool = True):
+    Parameters
+    ----------
+    data_basepath : Path
+        The ``ADE20K_2016_07_26`` folder.
+    include_missing_rel : bool
+        Also list images without a ``*_relationship.txt`` (their target is all zeros).
+    cache : bool
+        Serve samples from the preprocessed cache, building it first if it doesn't exist.
+        False runs the full pipeline (decode, resize, filter, heatmap) on every access.
+    cache_workers : int, optional
+        Processes used to build the cache (default: all CPUs).
+
+    Notes
+    -----
+    The cache holds, for every listed image in order, the 640x360 RGB (uint8) and the
+    target heatmap (float16) exactly as :meth:`_load_arrays` makes them, in
+    ``<data_basepath>/../cache/<key>/``:
+
+    - ``rgb.npy``: (N, 360, 640, 3) uint8, about 0.69 MB per image.
+    - ``target.npy``: (N, 360, 640) float16, about 0.46 MB per image.
+    - ``has_rel.npy``: (N,) bool.
+    - ``manifest.json``: the key's inputs and the file list; written last, so a cache
+      without it is incomplete and gets rebuilt.
+
+    For the 10,011 images with relationship files that is about 11.5 GB, built once in
+    about a minute or two on 16 cores. Both arrays are memory-mapped, so DataLoader
+    workers share the page cache instead of each loading a copy. ``key`` is a hash of
+    :data:`ADE_CACHE_VERSION`, :data:`FRAME_SIZE`, the :data:`ADE_SEAT_CLASSES` ids,
+    ``include_missing_rel`` and the file list; bump :data:`ADE_CACHE_VERSION` when the
+    pipeline changes in any other way.
+    """
+
+    def __init__(self, data_basepath: Path = DEFAULT_ADE20K_PATH, include_missing_rel: bool = True,
+                 cache: bool = True, cache_workers: int | None = None) -> None:
         super().__init__()
         _require_torch()
         self._data_basepath = data_basepath
@@ -594,15 +637,77 @@ class Ade20kDataset(Dataset):
         self._len: int = -1
         self._img_files: list[Path] = []
         self._load()
+        self._cache_dir: Path | None = None
+        self._rgb: np.ndarray | None = None       # (N, H, W, 3) uint8 memmap, opened lazily
+        self._target: np.ndarray | None = None    # (N, H, W) float16 memmap
+        self._has_rel: np.ndarray | None = None   # (N,) bool
+        if cache:
+            self._cache_dir = self._ensure_cache(cache_workers or os.cpu_count() or 1)
 
 
     def __len__(self) -> int:
         return self._len
 
-    def __getitem__(self, idx) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        next_item = self._get_dataset_item(self._img_files[idx])
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._cache_dir is None:
+            next_item = self._get_dataset_item(self._img_files[idx])
+        else:
+            if self._rgb is None:    # open per process: workers each map the same files
+                self._rgb = np.load(self._cache_dir / "rgb.npy", mmap_mode="r")
+                self._target = np.load(self._cache_dir / "target.npy", mmap_mode="r")
+                self._has_rel = np.load(self._cache_dir / "has_rel.npy")
+            assert self._target is not None and self._has_rel is not None
+            next_item = self._to_item(bool(self._has_rel[idx]), np.array(self._rgb[idx]),
+                                      np.array(self._target[idx], dtype=np.float32))
         return (next_item.image, next_item.heatmap, next_item.valid_box_mask)
-        
+
+    def _cache_key(self) -> tuple[str, dict]:
+        """Hash of everything that decides the cached arrays, and the inputs it hashes."""
+        info = {"version": ADE_CACHE_VERSION, "frame_size": list(FRAME_SIZE),
+                "seat_class_ids": sorted(ADE_SEAT_CLASSES),
+                "include_missing_rel": self._include_missing_rel,
+                "files": [str(p.relative_to(self._data_basepath)) for p in self._img_files]}
+        return hashlib.sha1(json.dumps(info).encode()).hexdigest()[:12], info
+
+    def _ensure_cache(self, workers: int) -> Path:
+        """Return the cache folder for this dataset, building it if it's missing.
+
+        Parameters
+        ----------
+        workers : int
+            Processes for the build.
+
+        Returns
+        -------
+        Path
+            ``<data_basepath>/../cache/<key>/``.
+        """
+        key, info = self._cache_key()
+        out = self._data_basepath.parent / "cache" / key
+        if (out / "manifest.json").exists():
+            return out
+        out.mkdir(parents=True, exist_ok=True)
+        n, (w, h) = len(self._img_files), FRAME_SIZE
+        print(f"building ADE cache {out} ({n} images, {n * h * w * 5 / 1e9:.1f} GB, "
+              f"{workers} processes)...")
+        rgb = np.lib.format.open_memmap(out / "rgb.npy", "w+", np.uint8, (n, h, w, 3))
+        target = np.lib.format.open_memmap(out / "target.npy", "w+", np.float16, (n, h, w))
+        has_rel: np.ndarray = np.zeros(n, bool)
+        t0 = time.time()
+        with mp.get_context("fork").Pool(workers, _ade_build_init, (self,)) as pool:
+            for k, (i, rel, im, tg) in enumerate(pool.imap_unordered(_ade_build_one, range(n), 16)):
+                rgb[i], target[i], has_rel[i] = im, tg, rel
+                if (k + 1) % 1000 == 0 or k + 1 == n:
+                    print(f"  {k + 1}/{n}  {time.time() - t0:.0f} s")
+        rgb.flush()
+        target.flush()
+        del rgb, target
+        np.save(out / "has_rel.npy", has_rel)
+        (out / "manifest.json").write_text(json.dumps(
+            info | {"key": key, "built": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "seconds": round(time.time() - t0)}, indent=1))
+        return out
+
 
     def _load(self) -> None:
         all_paths: list[Path] = []
@@ -620,6 +725,20 @@ class Ade20kDataset(Dataset):
 
 
     def _get_dataset_item(self, img_path: Path) -> AdeDatasetItem:
+        """Run the full pipeline for one image (no cache)."""
+        return self._to_item(*self._load_arrays(img_path))
+
+    def _load_arrays(self, img_path: Path) -> tuple[bool, npt.NDArray[np.uint8], npt.NDArray[np.float32]]:
+        """Decode, resize and build the target for one image: what the cache stores.
+
+        Returns
+        -------
+        has_rel_file : bool
+        rgb : np.ndarray
+            (360, 640, 3) uint8 RGB.
+        target : np.ndarray
+            (360, 640) seat heatmap in [0, 1].
+        """
         imga: npt.NDArray[np.uint8] = np.asarray(Image.open(img_path).convert("RGB")).astype(np.uint8)
 
         # Images from this dataset are all over the place so we need to resize every time
@@ -638,6 +757,20 @@ class Ade20kDataset(Dataset):
             # Need to reverse the order of frame size (W,H) -> (H,W) for numpy
             sega = np.zeros(FRAME_SIZE[::-1], dtype=np.uint8)
 
+        return has_rel_file, imga, sega.astype(np.float32)
+
+    def _to_item(self, has_rel_file: bool, imga: npt.NDArray[np.uint8],
+                 sega: npt.NDArray[np.float32]) -> AdeDatasetItem:
+        """Tensors for one sample, padded like the Glide frames.
+
+        Parameters
+        ----------
+        has_rel_file : bool
+        imga : np.ndarray
+            (360, 640, 3) uint8 RGB.
+        sega : np.ndarray
+            (360, 640) float32 target heatmap.
+        """
         # Get image and create tensor of shape (C=3, H, W)
         img: torch.Tensor = torch.from_numpy(imga).permute(2, 0, 1).float() / 255
 
@@ -740,6 +873,25 @@ class Ade20kDataset(Dataset):
         # remaining seat instance (1 at its core, 0 off seats), see seat_heatmap
         seat_ids = np.unique(B[B > 0])
         return seat_heatmap([B == i for i in seat_ids], *B.shape)
+
+
+# Cache-build workers (module level so the pool can pickle them). The dataset is handed to
+# each worker once, by the initializer, instead of with every task.
+_BUILD_DS: Ade20kDataset | None = None
+
+
+def _ade_build_init(ds: Ade20kDataset) -> None:
+    """Pool initializer: keep the dataset for :func:`_ade_build_one`."""
+    global _BUILD_DS
+    _BUILD_DS = ds
+    cv2.setNumThreads(1)    # one image per process; don't oversubscribe the CPUs
+
+
+def _ade_build_one(i: int) -> tuple[int, bool, np.ndarray, np.ndarray]:
+    """Arrays for image ``i`` of the dataset: ``(i, has_rel, rgb uint8, target float16)``."""
+    assert _BUILD_DS is not None
+    rel, rgb, target = _BUILD_DS._load_arrays(_BUILD_DS._img_files[i])
+    return i, rel, rgb, target.astype(np.float16)
 
 
 
