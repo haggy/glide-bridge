@@ -1,0 +1,89 @@
+# AffordGlide training pipeline (run 2026-12-04_with_ade_heatmap, current best).
+# Render: d2 --pad 40 affordglide_training.d2 affordglide_training.png
+vars: {
+  d2-config: {
+    layout-engine: elk
+    theme: 0
+  }
+}
+direction: right
+grid-rows: 2
+vertical-gap: 60
+
+title: |md
+  # AffordGlide training: auto-labeled Glide frames + filtered ADE20K
+| {near: top-center}
+
+classes: {
+  data: {style: {fill: "#F4F4F4"; stroke: "#8A8A8A"; border-radius: 6}}
+  label: {style: {fill: "#EFE6F7"; stroke: "#7A4FA3"; border-radius: 6}}
+  frozen: {style: {fill: "#E6EDF8"; stroke: "#4A6FA5"; stroke-dash: 4; border-radius: 6}}
+  trained: {style: {fill: "#FCE7CF"; stroke: "#D9822B"; stroke-width: 2; border-radius: 6}}
+  loss: {style: {fill: "#FBE3E3"; stroke: "#B5484A"; border-radius: 6}}
+  box: {style: {fill: "#FFFFFF"; stroke: "#555555"}}
+}
+
+data: "" {
+  direction: right
+  style: {fill: transparent; stroke: transparent}
+
+  glide: "Glide data: auto-labels, offline (no hand labels)" {
+    class: box
+    bags: "17 Glide recordings\nforward camera, 640×360\n4,610 usable frames" {class: data}
+    qwen: "Qwen3.5-9B\ngate: keep if p_sit ≥ 0.3\nthen label · box · point per seat" {class: label}
+    sam: "SAM 2.1\nbox + point → mask" {class: label}
+    yolo: "YOLO26n (COCO) cross-check\n(p_sit + w·conf) / (1 + w) ≥ 0.5\nw = 0.8 chairs, 0.5 benches" {class: label}
+    split: "Split by recording\ntrain 3,971 (1,311 with seats)\nval 639 (2 held-out recordings)" {class: data}
+    bags -> qwen -> sam -> yolo -> split
+  }
+
+  ade: "Public data: ADE20K + ADE-Affordance" {
+    class: box
+    imgs: "9,010 training images\n(1,000 held out)\nresized to 640×360" {class: data}
+    filter: "Keep sit = 6 objects only if\nADE20K class ∈ 33 seat classes\n(drops floors, beds, grass, rugs)" {class: label}
+    cache: "Memory-mapped\ndisk cache" {class: data}
+    imgs -> filter -> cache
+  }
+
+  target: "Peaked target heatmaps\ndistance to mask edge,\n1 at object center,\nobjects merged by pixelwise max" {class: label}
+  epoch: "Each epoch\nall Glide seat frames\n+ equal draw of empty frames (h-flip)\n+ all 9,010 ADE images" {class: data}
+
+  glide.split -> target: "seat masks"
+  ade.cache -> target: "seat masks"
+  target -> epoch
+}
+
+loop: "Training loop" {
+  direction: right
+  class: box
+  batch: "Batch of 8\nRGB + peaked target\n(from above)" {class: data}
+
+  model: "AffordGlide" {
+    style: {fill: "#FFFBF5"; stroke: "#D9822B"}
+    backbone: "YOLO26n backbone + neck\nfrozen, eval mode\nP3 · P4 · P5 features" {class: frozen}
+    head: "Heatmap head (5.43 M params)\n1×1 convs → 256, upsample, concat 768\n3×3 conv, SiLU, 3×3 conv → 1, ×8" {class: trained}
+    backbone -> head
+  }
+
+  loss: "Masked MSE\nprediction vs. peaked target\nvalid (unpadded) pixels only" {class: loss}
+  opt: "AdamW, lr 1e-4\nupdates the head only" {class: loss}
+  val: "Validate each epoch\non the 2 held-out Glide recordings\nkeep best.pt = lowest val loss\n(epoch 27 of 30)" {class: data}
+
+  batch -> model.backbone: "RGB"
+  batch -> loss: "target" {style.stroke-dash: 3}
+  model.head -> loss: "predicted heatmap"
+  loss -> opt
+  opt -> model.head: "gradients" {style: {stroke: "#B5484A"; stroke-dash: 5}}
+  model -> val
+}
+
+legend: "Legend" {
+  near: bottom-center
+  style: {fill: "#FFFFFF"; stroke: "#BBBBBB"}
+  grid-columns: 5
+  l: "labeling / targets" {class: label}
+  f: "frozen (pretrained)" {class: frozen}
+  t: "trained" {class: trained}
+  o: "loss / optimizer" {class: loss}
+  d: "data" {class: data}
+}
