@@ -724,19 +724,8 @@ class Ade20kDataset(Dataset):
         # Ultimately what we need to do is mask off (set to 0) any pixel
         # in B where the associated pixel in class IDs matrix is not
         # in the whitelist
-        # allowed_cls_mask = np.isin(cls_ids, allowed_class_ids)
-        # B[~allowed_cls_mask] = 0
-
-        for obj_id in np.unique(B):
-            if obj_id == 0:
-                continue
-
-            # Using argmax here to guard against stray pixels in the object
-            # having more than one class ID (usually shouldn't happen)
-            obj_cls = int(np.bincount(cls_ids[B == obj_id]).argmax())
-            if obj_cls not in allowed_class_ids:
-                # Remove the mask
-                B[B == obj_id] = 0
+        allowed_cls_mask = np.isin(cls_ids, list(allowed_class_ids))
+        B[~allowed_cls_mask] = 0
 
         return (B > 0).astype(np.uint8)
 
