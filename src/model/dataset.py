@@ -621,18 +621,22 @@ class Ade20kDataset(Dataset):
 
     def _get_dataset_item(self, img_path: Path) -> AdeDatasetItem:
         imga: npt.NDArray[np.uint8] = np.asarray(Image.open(img_path).convert("RGB")).astype(np.uint8)
-        has_rel_file, raw_seg = self._get_base_seg_mask(imga, img_path)
-
-        if not has_rel_file:
-            # Since there's no relationship file, just create an empty mask
-            sega = np.zeros(raw_seg.shape, dtype=np.uint8)
 
         # Images from this dataset are all over the place so we need to resize every time
         if imga[..., -1].shape != FRAME_SIZE:
             imga = cv2.resize(imga, FRAME_SIZE, interpolation=cv2.INTER_LINEAR)
-            sega = cv2.resize(raw_seg, FRAME_SIZE, interpolation=cv2.INTER_NEAREST)
+        
+        has_rel_file, raw_seg = self._get_base_seg_mask(imga, img_path)
+        sega = raw_seg
+        if has_rel_file:
+            if sega[..., -1].shape != FRAME_SIZE:
+                sega = cv2.resize(raw_seg, FRAME_SIZE, interpolation=cv2.INTER_NEAREST)
 
-        sega = self._postprocess_seg_mask(sega, rel_path=self._get_rel_for_image(img_path))
+            sega = self._postprocess_seg_mask(sega, rel_path=self._get_rel_for_image(img_path))
+        else:
+            # Since there's no relationship file, just create an empty mask
+            # Need to reverse the order of frame size (W,H) -> (H,W) for numpy
+            sega = np.zeros(FRAME_SIZE[::-1], dtype=np.uint8)
 
         # Get image and create tensor of shape (C=3, H, W)
         img: torch.Tensor = torch.from_numpy(imga).permute(2, 0, 1).float() / 255
@@ -667,6 +671,19 @@ class Ade20kDataset(Dataset):
 
 
     def _get_base_seg_mask(self, imga: npt.NDArray[np.uint8], img_path: Path) -> tuple[bool, npt.NDArray[np.uint8]]:
+        """
+        Loads the base segment mask image for the given RGB image
+
+        Inputs:
+        ---------
+        imga: (H, W, C) array of the RGB image
+        img_path: The path to the RGB image
+        
+        Returns:
+        ----------
+        tuple containing the flag for the existence of a rel file and a segment mask (H, W) all 0's and 1's
+        """
+        
         relpath = self._get_rel_for_image(img_path)
         if not relpath:
             return False, np.zeros(imga.shape[:2], dtype=np.uint8)
@@ -686,14 +703,6 @@ class Ade20kDataset(Dataset):
         The B channel is the instance map, i.e. what object instance
         each pixel maps to
 
-        Inputs:
-        ---------
-        imga: (H, W, C) array of the RGB image
-
-        Returns:
-        ----------
-        segment mask (H, W) all 0's and 1's
-        Assumes a relationship file exists at :data: rel_path
         """
         # This filters to truly sittable i.e. not occupied, dangerous, broken, etc
         sittable_classes: list[int] = []
@@ -731,13 +740,6 @@ class Ade20kDataset(Dataset):
 
 
 
-
-
-
-
-
-
-
 if __name__ == "__main__":
     # kept, dropped = load_sources(camera="up")
     # train, val = split_by_recording(kept)
@@ -756,7 +758,7 @@ if __name__ == "__main__":
     #     print(f"{name}: {len(part)} frames, {sum(len(x.seats) for x in part)} seats, "
     #           f"{sum(not x.seats for x in part)} empty")
 
-    ds = Ade20kDataset(include_missing_rel=False)
+    ds = Ade20kDataset(include_missing_rel=True)
     print(f"Loaded {len(ds)} items")
 
     import time
