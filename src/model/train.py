@@ -39,6 +39,9 @@ ADE20K + ADE-Affordance (:class:`src.model.dataset.Ade20kDataset`, ``data/ade20k
   still follow the robot validation loss, so ``best_model.py`` rankings are unchanged.
 - The held-out part is a fixed random ``--ade-val-fraction`` of the dataset's images
   (seeded by ``--ade-seed``, independent of ``--seed``), so runs share it.
+- Only images with an ADE-Affordance ``*_relationship.txt`` are used (10,011 of 22,210):
+  the others have no sit labels, so their all-zero targets would teach "no seat" on
+  images full of chairs. ``--ade-include-unlabeled`` uses them anyway.
 - ADE images are decoded per sample, in ``--workers`` DataLoader processes.
 
 Examples
@@ -295,6 +298,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--ade-eval-max", type=int, default=1000,
                    help="evaluate on at most this many held-out ADE images (0: all)")
     p.add_argument("--ade-seed", type=int, default=0, help="seed of the ADE train/held-out split")
+    p.add_argument("--ade-include-unlabeled", action="store_true",
+                   help="also use ADE images without a relationship file (all-zero targets)")
     p.add_argument("--ade-path", type=Path, default=ADE20K_DIR,
                    help="ADE20K_2016_07_26 folder")
     p.add_argument("--workers", type=int, default=6,
@@ -340,7 +345,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ade_val_dl: DataLoader | None = None
     workers: int = args.workers if use_ade else 0
     if use_ade:
-        ade_ds = Ade20kDataset(args.ade_path)
+        ade_ds = Ade20kDataset(args.ade_path, include_missing_rel=args.ade_include_unlabeled)
         ade_train_idx, ade_val_idx = split_ade(len(ade_ds), args.ade_val_fraction, args.ade_seed)
         if args.ade_eval_max > 0:
             ade_val_idx = ade_val_idx[:args.ade_eval_max]

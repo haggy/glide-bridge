@@ -142,6 +142,49 @@ ROW_FLAG_KEEP: frozenset[str] = frozenset({"down_t50.7", "up_t18.5", "up_t18.7"}
 
 _NAME = re.compile(r"^(?P<rec>.+)_(?P<camera>up|down)_t(?P<t>\d+(?:\.\d+)?)\.png$")
 
+# ADE Dataset Constants
+DEFAULT_ADE20K_PATH: Path = Path(__file__).resolve().parents[2] / "data" / "ade20k" / "ADE20K_2016_07_26"
+# The ADE dataset includes "floor" and "ground" as sittable which dilutes the model's learned
+# actual seating so we whitelist the known desirable seating from the data
+# ADE20K class id -> name for the classes that count as seats. Ids are 1-based, as decoded
+# from _seg.png (class = R // 10 * 256 + G; 0 = unlabeled), i.e. objectnames[id - 1] in
+# index_ade20k.mat.
+ADE_SEAT_CLASSES: dict[int, str] = {
+    57: "armchair",
+    181: "bench",
+    209: "bleachers",
+    471: "chair",
+    472: "chair desk",
+    474: "chairs desk",
+    704: "deck chair, beach chair",
+    705: "deck chairs",
+    725: "desk chair",
+    993: "folding chair",
+    994: "folding chairs",
+    1121: "grandstand, covered stand",
+    1122: "grandstands",
+    1702: "ottoman, pouf, pouffe, puff, hassock",
+    2041: "racking chair",  # sic: a misspelled rocking chair in ADE
+    2082: "reclining chair",
+    2142: "rocking chair",
+    2272: "seat",
+    2278: "seating",
+    2279: "seats",
+    2447: "small chair",
+    2473: "sofa, couch, lounge",
+    2529: "staircase",
+    2530: "stairs, steps",
+    2531: "stairway, staircase",
+    2559: "steel chair",
+    2567: "step",
+    2569: "step, stair",
+    2570: "steps",
+    2586: "stool",
+    2587: "stools",
+    2679: "swivel chair",
+    3104: "rocking chair, rocker",
+}
+
 
 @dataclass
 class Seat:
@@ -522,9 +565,6 @@ class SeatHeatmapDataset(Dataset):
                 pad_to_stride(valid, False))
 
 
-
-DEFAULT_ADE20K_PATH: Path = Path.cwd().parent.parent / "data" / "ade20k" / "ADE20K_2016_07_26"
-
 @dataclass
 class AdeDatasetItem:
     """
@@ -581,13 +621,18 @@ class Ade20kDataset(Dataset):
 
     def _get_dataset_item(self, img_path: Path) -> AdeDatasetItem:
         imga: npt.NDArray[np.uint8] = np.asarray(Image.open(img_path).convert("RGB")).astype(np.uint8)
-        has_rel_file, sega = self._get_seg_mask(imga, img_path)
+        has_rel_file, raw_seg = self._get_base_seg_mask(imga, img_path)
+
+        if not has_rel_file:
+            # Since there's no relationship file, just create an empty mask
+            sega = np.zeros(raw_seg.shape, dtype=np.uint8)
 
         # Images from this dataset are all over the place so we need to resize every time
         if imga[..., -1].shape != FRAME_SIZE:
             imga = cv2.resize(imga, FRAME_SIZE, interpolation=cv2.INTER_LINEAR)
-            sega = cv2.resize(sega, FRAME_SIZE, interpolation=cv2.INTER_NEAREST)
+            sega = cv2.resize(raw_seg, FRAME_SIZE, interpolation=cv2.INTER_NEAREST)
 
+        sega = self._postprocess_seg_mask(sega, rel_path=self._get_rel_for_image(img_path))
 
         # Get image and create tensor of shape (C=3, H, W)
         img: torch.Tensor = torch.from_numpy(imga).permute(2, 0, 1).float() / 255
@@ -621,36 +666,82 @@ class Ade20kDataset(Dataset):
         return relpath if relpath.exists() else None
 
 
-    def _get_seg_mask(self, imga: npt.NDArray[np.uint8], img_path: Path) -> tuple[bool, npt.NDArray[np.uint8]]:
+    def _get_base_seg_mask(self, imga: npt.NDArray[np.uint8], img_path: Path) -> tuple[bool, npt.NDArray[np.uint8]]:
+        relpath = self._get_rel_for_image(img_path)
+        if not relpath:
+            return False, np.zeros(imga.shape[:2], dtype=np.uint8)
+        
+        # Now we create a mask by setting all the sittable cells in the segment
+        # image to 1, 0 otherwise
+        segpath = img_path.parent / f"{img_path.stem}_seg.png"
+        
+        return True, np.asarray(Image.open(segpath).convert("RGB")).astype(int)
+
+    def _postprocess_seg_mask(self, raw_seg: npt.NDArray[np.uint8], rel_path: Path) -> npt.NDArray[np.uint8]:
         """
+        Segmentation Mask Overview: 
+        The segmentation image is RGB coded but ADE20K has over 3000 classes
+        so it needs more than one 8 bit channel to store them
+        The R and G channels together form the class ID (cls = R // 10 * 256 + G)
+        The B channel is the instance map, i.e. what object instance
+        each pixel maps to
+
         Inputs:
         ---------
         imga: (H, W, C) array of the RGB image
 
         Returns:
         ----------
-        Tuple of "has relationship file", segment mask (H, W)
-        If an image does not have a relationship file, the segment mask is all 0
+        segment mask (H, W) all 0's and 1's
+        Assumes a relationship file exists at :data: rel_path
         """
-        relpath = self._get_rel_for_image(img_path)
-        if not relpath:
-            return False, np.zeros(imga.shape[:2], dtype=np.uint8)
-        
+        # This filters to truly sittable i.e. not occupied, dangerous, broken, etc
         sittable_classes: list[int] = []
-        with open(relpath, "r") as rf:
+        with open(rel_path, "r") as rf:
             sittable_classes.extend(
                 [int(l.split('#')[0]) for l in str(rf.read()).split("\n")
                     if l.strip() and l.split('#')[1].strip() == '6']
             )
 
-        # Now we create a mask by setting all the sittable cells in the segment
-        # image to 1, 0 otherwise
-        segpath = img_path.parent / f"{img_path.stem}_seg.png"
-        # Technically already RGB but converting just to be safe
-        seg = np.asarray(Image.open(segpath).convert("RGB")).astype(int)
-        # (H, W, C) -> (H, W) on channel 3
-        seg = seg[..., 2]
-        return True, np.isin(seg, sittable_classes).astype(np.uint8)
+        seg = raw_seg
+        
+        # (H, W) boolean mask where True means the pixel is sittable
+        sit_mask = np.isin(seg[..., 2], sittable_classes)
+        # Set any areas that are not truly sittable to 0 so we ignore them
+        seg[~sit_mask] = 0
+
+        # B is in the instance ID per pixel
+        # class IDs come from R and G below
+        R, G, B = seg[..., 0], seg[..., 1], seg[..., 2]
+
+        # Now that we have surfaces considered sittable by
+        # ADE dataset, we filter to object class IDs that the Glide user 
+        # would be interested in. We do this to avoid masking surfaces
+        # like the floor or earth
+        cls_ids = R // 10 * 256 + G
+        allowed_class_ids = ADE_SEAT_CLASSES.keys()
+
+        # Ultimately what we need to do is mask off (set to 0) any pixel
+        # in B where the associated pixel in class IDs matrix is not
+        # in the whitelist
+        # allowed_cls_mask = np.isin(cls_ids, allowed_class_ids)
+        # B[~allowed_cls_mask] = 0
+
+        for obj_id in np.unique(B):
+            if obj_id == 0:
+                continue
+
+            # Using argmax here to guard against stray pixels in the object
+            # having more than one class ID (usually shouldn't happen)
+            obj_cls = int(np.bincount(cls_ids[B == obj_id]).argmax())
+            if obj_cls not in allowed_class_ids:
+                # Remove the mask
+                B[B == obj_id] = 0
+
+        return (B > 0).astype(np.uint8)
+
+
+
 
 
 
@@ -678,3 +769,11 @@ if __name__ == "__main__":
 
     ds = Ade20kDataset(include_missing_rel=False)
     print(f"Loaded {len(ds)} items")
+
+    import time
+
+    t0 = time.perf_counter()
+    for i in range(100):
+        ds[i]
+
+    print(f"Load of 100 items: {time.perf_counter() - t0:.3f} s")
