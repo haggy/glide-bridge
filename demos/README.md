@@ -16,7 +16,7 @@ hand-written.
 - **Metrics at that epoch:** loss vs zero baseline 0.49 (eval_loss 0.0038 / 0.0077), peak hit 0.92, warm IoU 0.25, empty peak 0.15
 - **Notes:** Retrained with the seven 2026-11-26 bags added (wooden wall benches, steel pillar benches, lab) and per-label YOLO weights in the label filter (chair 0.8, bench 0.5; issue tracker PP-10): 411 bench boxes in training vs 135. Same held-out validation as `2026-11-28_with_1125` scores about even (peak hit 0.92 vs 0.94, warm IoU 0.27 vs 0.20 on the old labels), but it finds the wooden and steel benches the old model missed (checked by hand on the 11-26 bags). Ranked second by loss only because the validation labels differ.
 - **Drive:** [models/2026-12-03_with_1126_yoloweight](https://drive.google.com/drive/folders/1eWTgPKqCR3p1-MOZSZBBAvvJxesadvQi)
-- **Uploaded:** 2026-12-03, sha256 `fa4485ee763e`
+- **Uploaded:** 2026-12-03, sha256 `fa4485ee763e
 
 Use it with `AFFORDANCE_CKPT=data/runs/<run>/best.pt ./demos/stream_demo.sh ...` or `--affordance data/runs/<run>/best.pt`; without one, the viewer loads the newest `best.pt`, which may not be this one.
 
@@ -38,6 +38,7 @@ Scored at each run's lowest `eval_loss` epoch (the saved `best.pt`). Loss vs zer
 | `2026-11-26_lr_1e-3` | 28 / 29 | 0.63 | 0.87 | 0.01 | 0.15 | 11 MB |
 | `2026-11-26_lr_3e-4` | 21 / 31 | 0.64 | 0.85 | 0.01 | 0.13 | 11 MB |
 | `2026-11-27_combined_lr_3e-4` | 17 / 27 | 0.71 | 0.86 | 0.03 | 0.16 | 11 MB |
+| `2026-12-04_with_ade_seats_v2` | 11 / 19 | 0.76 | 0.88 | 0.09 | 0.14 | 32 MB |
 | `2026-11-27_14-01-37` | 54 / 55 | 0.96 | 0.31 | 0.00 | 0.07 | 264 MB |
 <!-- best_model.py: end -->
 

@@ -632,7 +632,7 @@ class Ade20kDataset(Dataset):
             if sega[..., -1].shape != FRAME_SIZE:
                 sega = cv2.resize(raw_seg, FRAME_SIZE, interpolation=cv2.INTER_NEAREST)
 
-            sega = self._postprocess_seg_mask(sega, rel_path=self._get_rel_for_image(img_path))
+            sega = self._postprocess_seg_mask(sega.astype(int), rel_path=self._get_rel_for_image(img_path))
         else:
             # Since there's no relationship file, just create an empty mask
             # Need to reverse the order of frame size (W,H) -> (H,W) for numpy
@@ -692,9 +692,9 @@ class Ade20kDataset(Dataset):
         # image to 1, 0 otherwise
         segpath = img_path.parent / f"{img_path.stem}_seg.png"
         
-        return True, np.asarray(Image.open(segpath).convert("RGB")).astype(int)
+        return True, np.asarray(Image.open(segpath).convert("RGB"), dtype=np.uint8)
 
-    def _postprocess_seg_mask(self, raw_seg: npt.NDArray[np.uint8], rel_path: Path) -> npt.NDArray[np.uint8]:
+    def _postprocess_seg_mask(self, raw_seg: npt.NDArray[np.uint8], rel_path: Path) -> npt.NDArray[np.float32]:
         """
         Segmentation Mask Overview: 
         The segmentation image is RGB coded but ADE20K has over 3000 classes
@@ -736,7 +736,10 @@ class Ade20kDataset(Dataset):
         allowed_cls_mask = np.isin(cls_ids, list(allowed_class_ids))
         B[~allowed_cls_mask] = 0
 
-        return (B > 0).astype(np.uint8)
+        # Peaked target like the Glide frames: one distance-transform heatmap per
+        # remaining seat instance (1 at its core, 0 off seats), see seat_heatmap
+        seat_ids = np.unique(B[B > 0])
+        return seat_heatmap([B == i for i in seat_ids], *B.shape)
 
 
 
