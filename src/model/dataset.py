@@ -758,7 +758,7 @@ if __name__ == "__main__":
     #     print(f"{name}: {len(part)} frames, {sum(len(x.seats) for x in part)} seats, "
     #           f"{sum(not x.seats for x in part)} empty")
 
-    ds = Ade20kDataset(include_missing_rel=True)
+    ds = Ade20kDataset(include_missing_rel=False)
     print(f"Loaded {len(ds)} items")
 
     import time
