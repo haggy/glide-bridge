@@ -33,7 +33,7 @@ perception: "" {
     cam -> relay
   }
 
-  laptop: "Laptop (RTX 4070 Ti): heatmap model" {
+  laptop: "Laptop: Sittability heatmap model" {
     class: box
     pre: "Pad to 640×384\n(12 px top and bottom)\nRGB in [0, 1]" {class: data}
 
@@ -65,7 +65,7 @@ perception: "" {
     model.head -> post
   }
 
-  robot.relay -> laptop.pre: "Wi-Fi: color"
+  robot.relay -> laptop.pre: "Wi-Fi"
 }
 
 nav: "Laptop: heatmap to steering" {
@@ -73,16 +73,14 @@ nav: "Laptop: heatmap to steering" {
   direction: right
   heat: "Sittability heatmap\n640×360, values in [0, 1]\n(from the model above)" {class: data}
   bev: "Bird's-eye view\nheat projected with depth\n(camera 0.67 m, floor fit)" {class: nav}
-  cost: "Synthetic costmap\nfrom depth + odometry" {class: nav}
   plan: "Navigation function\nmulti-source Dijkstra to seats\nsteer down −∇D" {class: nav}
   cmd: "Twist (differential steering)\nspeed ≤ 0.14 m/s, yaw rate ±0.6 rad/s\ncomputed and displayed" {class: nav}
-  depth: "From the relay:\ndepth, TF, odometry" {class: data}
+  depth: "From the relay:\ncostmap, TF, odometry" {class: data}
 
   heat -> bev
   depth -> bev: "depth + TF" {style.stroke-dash: 3}
-  depth -> cost: "depth + odometry" {style.stroke-dash: 3}
+  depth -> plan: {style.stroke-dash: 3}
   bev -> plan: "seat goals"
-  cost -> plan: "obstacles"
   plan -> cmd
 }
 
