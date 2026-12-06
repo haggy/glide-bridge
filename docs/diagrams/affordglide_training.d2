@@ -30,7 +30,7 @@ data: "" {
   glide: "Glide data: auto-labels, offline (no hand labels)" {
     class: box
     bags: "17 Glide recordings\nforward camera, 640×360\n4,610 usable frames" {class: data}
-    qwen: "Qwen3.5-9B\ngate: keep if p_sit ≥ 0.3\nthen label · box · point per seat" {class: label}
+    qwen: "Qwen3.5-9B\cond: keep if p_sit ≥ 0.3\nthen label · box · point per seat" {class: label}
     sam: "SAM 2.1\nbox + point → mask" {class: label}
     yolo: "YOLO26n (COCO) cross-check\n(p_sit + w·conf) / (1 + w) ≥ 0.5\nw = 0.8 chairs, 0.5 benches" {class: label}
     split: "Split by recording\ntrain 3,971 (1,311 with seats)\nval 639 (2 held-out recordings)" {class: data}
@@ -67,7 +67,7 @@ loop: "Training loop" {
 
   loss: "Masked MSE\nprediction vs. peaked target\nvalid (unpadded) pixels only" {class: loss}
   opt: "AdamW, lr 1e-4\nupdates the head only" {class: loss}
-  val: "Validate each epoch\non the 2 held-out Glide recordings\nkeep best.pt = lowest val loss\n(epoch 27 of 30)" {class: data}
+  val: "Validate each epoch\non the 2 held-out Glide recordings\nkeep best.pt = lowest val loss" {class: data}
 
   batch -> model.backbone: "RGB"
   batch -> loss: "target" {style.stroke-dash: 3}
