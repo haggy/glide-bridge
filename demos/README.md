@@ -7,6 +7,7 @@ hand-written.
 
 - [Best affordance model](#best-affordance-model): `demos/best_model.py`
 - [Rosbag descriptions](#rosbag-descriptions): `demos/bag_descriptions.py`
+- [CBF-RRT planner demos](#cbf-rrt-planner-demos-demoscbf): `demos/cbf/` (hand-written)
 
 <!-- best_model.py: begin -->
 ## Best affordance model
@@ -642,3 +643,22 @@ the **Scene** column, **RGB stream** and **Notes** lines are hand-written and ke
 | `/camera_up/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 90 | 41 |
 | **Total** | | 300 | 138 |
 <!-- bag_descriptions.py: end -->
+
+## CBF-RRT planner demos (`demos/cbf/`)
+
+The ME 570 planner (`src/planner_cbf/`): CBF-RRT to the affordance goal region (free
+space within `--reach` of the heatmap's hot costmap cells). The person sets the speed and
+the planner sets only the yaw rate. Each tree edge is a rollout of the Glide model with
+the safety filter applied at every step. The branch is smoothed into a cubic B-spline,
+and the yaw rate that tracks it goes through the filter again. The filter is the
+**No-Op placeholder** (`NoOpFilter`) until the speed-independent CBF exists, so for now
+the tree is kept collision-free only by its own `h >= 0` check (plain kinodynamic RRT).
+
+- `./demos/cbf/stream_cbf.sh [BAG]`: replays a bag (synthetic costmap when
+  `data/synthetic/<bag>` exists) into `glide_bridge.ros.cbf_viewer`, a live figure with
+  camera + heatmap, the costmap with tree/branch/spline/`h = 0`, and the yaw rate
+  (nominal vs filtered) and clearance over time. Viewer options go in `VIEWER_ARGS`
+  (`--view 3`, `--reach 0.6`, `--record out.mp4`, `--headless --duration 60 --save out.png`).
+- `uv run python demos/cbf/cbf_snapshot.py [--seeds 6] [--save PNG]`: the same planner and
+  drawing on dev sample 1, no ROS.
+
