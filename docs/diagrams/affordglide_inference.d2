@@ -1,0 +1,96 @@
+# AffordGlide inference pipeline (live on the Glide, Dec 3).
+# Render: d2 --pad 40 affordglide_inference.d2 affordglide_inference.png
+vars: {
+  d2-config: {
+    layout-engine: elk
+    theme: 0
+  }
+}
+direction: right
+grid-rows: 2
+vertical-gap: 60
+
+title: |md
+  # AffordGlide inference: Glide camera to steering command
+| {near: top-center}
+
+classes: {
+  data: {style: {fill: "#F4F4F4"; stroke: "#8A8A8A"; border-radius: 6}}
+  frozen: {style: {fill: "#E6EDF8"; stroke: "#4A6FA5"; stroke-dash: 4; border-radius: 6}}
+  trained: {style: {fill: "#FCE7CF"; stroke: "#D9822B"; stroke-width: 2; border-radius: 6}}
+  nav: {style: {fill: "#E2F3E7"; stroke: "#3C9A5F"; border-radius: 6}}
+  box: {style: {fill: "#FFFFFF"; stroke: "#555555"}}
+}
+
+perception: "" {
+  style: {fill: transparent; stroke: transparent}
+  direction: right
+
+  robot: "On the Glide" {
+    class: box
+    cam: "Forward (up) camera\nOrbbec RGB-D\n640×360 RGB + depth" {class: data}
+    relay: "Read-only TCP relay\nJPEG color · PNG16 depth\nodometry · TF" {class: data}
+    cam -> relay
+  }
+
+  laptop: "Laptop: Sittability heatmap model" {
+    class: box
+    pre: "Pad to 640×384\n(12 px top and bottom)\nRGB in [0, 1]" {class: data}
+
+    model: "AffordGlide · 5.43 M trainable params · 14.3 ms/frame" {
+      style: {fill: "#FFFBF5"; stroke: "#D9822B"}
+      backbone: "YOLO26n backbone + neck\nfrozen, no gradients" {class: frozen}
+      p3: "P3\n64 × 48×80\nstride 8" {class: frozen}
+      p4: "P4\n128 × 24×40\nstride 16" {class: frozen}
+      p5: "P5\n256 × 12×20\nstride 32" {class: frozen}
+      c3: "1×1 conv → 256" {class: trained}
+      c4: "1×1 conv → 256\nupsample ×2" {class: trained}
+      c5: "1×1 conv → 256\nupsample ×4" {class: trained}
+      cat: "concat\n768 × 48×80" {class: trained}
+      head: "3×3 conv 768 → SiLU\n3×3 conv → 1\nbilinear upsample ×8" {class: trained}
+
+      backbone -> p3
+      backbone -> p4
+      backbone -> p5
+      p3 -> c3
+      p4 -> c4
+      p5 -> c5
+      c3 -> cat
+      c4 -> cat
+      c5 -> cat
+      cat -> head
+    }
+    post: "Crop padding, clamp to [0, 1]\nsittability heatmap 640×360" {class: data}
+    pre -> model.backbone
+    model.head -> post
+  }
+
+  robot.relay -> laptop.pre: "Wi-Fi"
+}
+
+nav: "Laptop: heatmap to steering" {
+  class: box
+  direction: right
+  heat: "Sittability heatmap\n640×360, values in [0, 1]\n(from the model above)" {class: data}
+  bev: "Bird's-eye view\nheat projected with depth\n(camera 0.67 m, floor fit)" {class: nav}
+  plan: "Navigation function\nmulti-source Dijkstra to seats\nsteer down −∇D" {class: nav}
+  cmd: "Twist (differential steering)\nspeed ≤ 0.14 m/s, yaw rate ±0.6 rad/s\ncomputed and displayed" {class: nav}
+  depth: "From the relay:\ncostmap, TF, odometry" {class: data}
+
+  heat -> bev
+  depth -> bev: "depth + TF" {style.stroke-dash: 3}
+  depth -> plan: {style.stroke-dash: 3}
+  bev -> plan: "seat goals"
+  plan -> cmd
+}
+
+
+legend: "Legend" {
+  near: bottom-center
+  style: {fill: "#FFFFFF"; stroke: "#BBBBBB"}
+  grid-columns: 4
+  f: "frozen (pretrained)" {class: frozen}
+  t: "trained (heatmap head)" {class: trained}
+  n: "planning" {class: nav}
+  d: "data / pre- and post-processing" {class: data}
+}

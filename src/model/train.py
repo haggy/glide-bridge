@@ -30,6 +30,22 @@ Metrics (see :func:`evaluate`):
 Most frames from the videos are empty, so each training epoch uses every frame with
 seats plus a fresh random draw of ``--empty-ratio`` times as many empty frames.
 
+ADE20K + ADE-Affordance (:class:`src.model.dataset.Ade20kDataset`, ``data/ade20k/``):
+
+- ``--ade-train R`` mixes ADE images into training: each epoch draws ``R`` times as many
+  ADE images as robot frames, at random from the ADE training part, shuffled together.
+- ``--ade-eval`` also evaluates on the held-out ADE part every epoch: ``ade_*`` columns
+  in ``log.csv``, dashed curves in ``curves.png``, ``preview_ade_eNNN.png``. Checkpoints
+  still follow the robot validation loss, so ``best_model.py`` rankings are unchanged.
+- The held-out part is a fixed random ``--ade-val-fraction`` of the dataset's images
+  (seeded by ``--ade-seed``, independent of ``--seed``), so runs share it.
+- Only images with an ADE-Affordance ``*_relationship.txt`` are used (10,011 of 22,210):
+  the others have no sit labels, so their all-zero targets would teach "no seat" on
+  images full of chairs. ``--ade-include-unlabeled`` uses them anyway.
+- ADE samples come from the preprocessed cache in ``data/ade20k/cache/`` (built on first
+  use, about 11.5 GB; see :class:`src.model.dataset.Ade20kDataset`), read in ``--workers``
+  DataLoader processes. ``--ade-no-cache`` decodes every image on every access instead.
+
 Examples
 --------
 ::
@@ -37,6 +53,8 @@ Examples
     uv run python -m src.model.train
     uv run python -m src.model.train --train-only --epochs 300   # stops at a plateau
     uv run python -m src.model.train --epochs 50 --lr 3e-4 --batch-size 8
+    uv run python -m src.model.train --ade-eval                  # robot data, ADE as a test
+    uv run python -m src.model.train --ade-train 1 --ade-eval    # + as many ADE images
 """
 
 from __future__ import annotations
@@ -54,13 +72,35 @@ from typing import Sequence
 import matplotlib
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset, Subset
 
 from src.model.affordance import AffordGlide
-from src.model.dataset import (VAL_RECORDINGS, SeatHeatmapDataset, load_sources,
-                               split_by_recording)
+from src.model.dataset import (VAL_RECORDINGS, Ade20kDataset, load_sources,
+                               split_by_recording, SeatHeatmapDataset)
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[2]
+ADE20K_DIR: Path = REPO_ROOT / "data/ade20k/ADE20K_2016_07_26"
+
+
+def split_ade(n: int, val_fraction: float, seed: int) -> tuple[list[int], list[int]]:
+    """Fixed random split of ``n`` ADE indices into training and held-out parts.
+
+    Parameters
+    ----------
+    n : int
+        Dataset length.
+    val_fraction : float
+        Share held out, in [0, 1].
+    seed : int
+        Seed of the permutation, so every run holds out the same images.
+
+    Returns
+    -------
+    train_idx, val_idx : list[int]
+    """
+    perm: list[int] = torch.randperm(n, generator=torch.Generator().manual_seed(seed)).tolist()
+    n_val = round(val_fraction * n)
+    return sorted(perm[n_val:]), sorted(perm[:n_val])
 
 
 def masked_mse(pred: torch.Tensor, target: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
@@ -92,7 +132,7 @@ def run_model(model: AffordGlide, x: torch.Tensor, quiet: bool) -> torch.Tensor:
 
 def evaluate(model: AffordGlide, loader: DataLoader, device: torch.device,
              quiet: bool, warm: float = 0.5) -> dict[str, float]:
-    """Loss and metrics over a loader.
+    """Loss and metrics over a loader (robot frames or ADE images).
 
     Parameters
     ----------
@@ -115,9 +155,10 @@ def evaluate(model: AffordGlide, loader: DataLoader, device: torch.device,
         ``T = target > warm``, summed over all frames.
         ``empty_peak``: mean over frames without objects of ``max(pred)`` (valid
         pixels), or NaN if there are none.
+        ``zero_loss``: masked MSE of an all-zero prediction, for reference.
     """
     model.eval()
-    total, count = 0.0, 0.0
+    total, count, zero_total = 0.0, 0.0, 0.0
     hits, frames = 0, 0
     inter, union = 0.0, 0.0
     empty_peaks: list[float] = []
@@ -127,6 +168,7 @@ def evaluate(model: AffordGlide, loader: DataLoader, device: torch.device,
             pred = run_model(model, img, quiet)
             n = float(valid.sum())
             total += float(masked_mse(pred, tgt, valid)) * n
+            zero_total += float((tgt.square() * valid).sum())
             count += n
             flat_pred = pred.masked_fill(~valid, float("-inf")).flatten(1)   # (B, H*W)
             at_peak = tgt.flatten(1).gather(1, flat_pred.argmax(1, keepdim=True))[:, 0]
@@ -139,22 +181,36 @@ def evaluate(model: AffordGlide, loader: DataLoader, device: torch.device,
             union += float((p | t).sum())
     return {"loss": total / max(count, 1.0), "peak_hit": hits / max(frames, 1),
             "warm_iou": inter / max(union, 1.0),
-            "empty_peak": float(np.mean(empty_peaks)) if empty_peaks else float("nan")}
+            "empty_peak": float(np.mean(empty_peaks)) if empty_peaks else float("nan"),
+            "zero_loss": zero_total / max(count, 1.0)}
 
 
-def save_preview(model: AffordGlide, ds: SeatHeatmapDataset, idx: Sequence[int],
-                 device: torch.device, path: Path, title: str, quiet: bool) -> None:
+def save_preview(model: AffordGlide, ds: Dataset, idx: Sequence[int],
+                 device: torch.device, path: Path, title: str, quiet: bool,
+                 names: Sequence[str] | None = None) -> None:
     """Save rows of frame | target | prediction for a few validation samples.
 
+    Parameters
+    ----------
+    ds : Dataset
+        Yields ``(image, target, valid)`` like :class:`SeatHeatmapDataset`.
+    names : sequence of str, optional
+        Row titles, one per ``idx``. Default: recording and frame key from ``ds.labels``.
+
+    Notes
+    -----
     Target and prediction share one color scale, 0 to 1, so they compare directly;
     values outside it are clipped in the plot only.
     """
+    if names is None:
+        names = [f"{ds.labels[i].recording.removeprefix('rosbag2_alpha_033_')} "
+                 f"{ds.labels[i].key}" for i in idx]
     import matplotlib.pyplot as plt
 
     model.eval()
     fig, axs = plt.subplots(len(idx), 3, figsize=(15, 3.2 * len(idx)), layout="constrained",
                             squeeze=False)
-    for row, i in zip(axs, idx):
+    for row, i, name in zip(axs, idx, names):
         img, tgt, valid = ds[i]
         with torch.no_grad():
             pred = run_model(model, img[None].to(device), quiet)[0].cpu()
@@ -163,8 +219,7 @@ def save_preview(model: AffordGlide, ds: SeatHeatmapDataset, idx: Sequence[int],
         crop = (slice(int(rows[0]), int(rows[-1]) + 1), slice(int(cols[0]), int(cols[-1]) + 1))
         p: np.ndarray = pred.numpy()[crop]
         row[0].imshow(img.permute(1, 2, 0).numpy()[crop])
-        row[0].set_title(f"{ds.labels[i].recording.removeprefix('rosbag2_alpha_033_')} "
-                         f"{ds.labels[i].key}")
+        row[0].set_title(name)
         row[1].imshow(tgt.numpy()[crop], cmap="inferno", vmin=0, vmax=1)
         row[1].set_title("target")
         im = row[2].imshow(p, cmap="inferno", vmin=0, vmax=1)
@@ -195,6 +250,13 @@ def plot_curves(log: list[dict[str, float]], eval_name: str, path: Path) -> None
     bx.plot(ep, [r["peak_hit"] for r in log], label="peak hit rate")
     bx.plot(ep, [r["warm_iou"] for r in log], label="warm IoU (> 0.5)")
     bx.plot(ep, [r["empty_peak"] for r in log], label="peak heat on empty frames (lower is better)")
+    if "ade_loss" in log[0]:
+        ax.plot(ep, [r["ade_loss"] for r in log], ls="--", label="ADE held-out, eval mode")
+        ax.axhline(log[0]["ade_zero_loss"], color="gray", ls=":", lw=1,
+                   label="ADE held-out, predict all zeros")
+        ax.legend()
+        bx.plot(ep, [r["ade_peak_hit"] for r in log], ls="--", label="ADE peak hit rate")
+        bx.plot(ep, [r["ade_warm_iou"] for r in log], ls="--", label="ADE warm IoU")
     bx.set_ylim(0, 1)
     bx.set_xlabel("epoch")
     bx.set_title(f"accuracy on {eval_name}")
@@ -228,6 +290,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--device", default=None,
                    help="cuda or cpu (default: cuda if available); cpu works while the GPU is busy")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--ade-train", type=float, default=0.0,
+                   help="ADE images drawn per epoch, as a multiple of the robot frames drawn "
+                        "(0: no ADE in training)")
+    p.add_argument("--ade-eval", action="store_true",
+                   help="also evaluate on the held-out ADE images every epoch (ade_* columns)")
+    p.add_argument("--ade-val-fraction", type=float, default=0.1,
+                   help="share of ADE images held out for --ade-eval and never trained on")
+    p.add_argument("--ade-eval-max", type=int, default=1000,
+                   help="evaluate on at most this many held-out ADE images (0: all)")
+    p.add_argument("--ade-seed", type=int, default=0, help="seed of the ADE train/held-out split")
+    p.add_argument("--ade-include-unlabeled", action="store_true",
+                   help="also use ADE images without a relationship file (all-zero targets)")
+    p.add_argument("--ade-no-cache", action="store_true",
+                   help="decode ADE images on every access instead of using the preprocessed cache")
+    p.add_argument("--ade-path", type=Path, default=ADE20K_DIR,
+                   help="ADE20K_2016_07_26 folder")
+    p.add_argument("--workers", type=int, default=6,
+                   help="DataLoader worker processes when ADE images are used")
     p.add_argument("--verbose", action="store_true", help="show what forward() prints")
     args = p.parse_args(argv)
     matplotlib.use("Agg")
@@ -262,6 +342,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"training frames: {len(pos_idx)} with seats, {len(neg_idx)} empty "
           f"({n_neg} drawn per epoch)")
 
+    use_ade = args.ade_train > 0 or args.ade_eval
+    ade_ds: Ade20kDataset | None = None
+    ade_train_idx: list[int] = []
+    ade_val_idx: list[int] = []
+    ade_val_dl: DataLoader | None = None
+    workers: int = args.workers if use_ade else 0
+    if use_ade:
+        ade_ds = Ade20kDataset(args.ade_path, include_missing_rel=args.ade_include_unlabeled,
+                               cache=not args.ade_no_cache)
+        ade_train_idx, ade_val_idx = split_ade(len(ade_ds), args.ade_val_fraction, args.ade_seed)
+        if args.ade_eval_max > 0:
+            ade_val_idx = ade_val_idx[:args.ade_eval_max]
+        n_ade = min(len(ade_train_idx), round(args.ade_train * (len(pos_idx) + n_neg)))
+        print(f"ADE20K: {len(ade_ds)} images, {len(ade_train_idx)} for training "
+              f"({n_ade} drawn per epoch), {len(ade_val_idx)} held out"
+              f"{' (evaluated each epoch)' if args.ade_eval else ''}")
+        if args.ade_eval:
+            ade_val_dl = DataLoader(Subset(ade_ds, ade_val_idx), args.batch_size,
+                                    num_workers=workers, persistent_workers=workers > 0)
+
     model = AffordGlide().to(device)
     params = [q for q in model.parameters() if q.requires_grad]
     print(f"device {device}; trainable parameters: {sum(q.numel() for q in params):,}")
@@ -272,6 +372,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                    for _, t, v in val_dl) / sum(float(v.sum()) for _, _, v in val_dl)
     with_seats = [i for i, lab in enumerate(val_labels) if lab.seats]
     preview_idx = with_seats[:: max(1, len(with_seats) // 4)][:4]
+    ade_preview_idx: list[int] = ade_val_idx[:: max(1, len(ade_val_idx) // 4)][:4]
 
     log: list[dict[str, float]] = []
     best = float("inf")
@@ -282,8 +383,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         total, n_batches = 0.0, 0
         pick = torch.randperm(len(neg_idx))[:n_neg].tolist()
         epoch_idx = pos_idx + [neg_idx[j] for j in pick]
-        train_dl = DataLoader(Subset(train_ds, epoch_idx), args.batch_size, shuffle=True,
-                              drop_last=True)
+        parts: list[Dataset] = [Subset(train_ds, epoch_idx)]
+        if ade_ds is not None and args.ade_train > 0:
+            ade_pick = torch.randperm(len(ade_train_idx))[:n_ade].tolist()
+            parts.append(Subset(ade_ds, [ade_train_idx[j] for j in ade_pick]))
+        train_dl = DataLoader(ConcatDataset(parts), args.batch_size, shuffle=True,
+                              drop_last=True, num_workers=workers)
         for img, tgt, valid in train_dl:
             img, tgt, valid = img.to(device), tgt.to(device), valid.to(device)
             loss = masked_mse(run_model(model, img, quiet), tgt, valid)
@@ -298,6 +403,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "eval_zero_loss": val_zero, "peak_hit": ev["peak_hit"],
                     "warm_iou": ev["warm_iou"], "empty_peak": ev["empty_peak"],
                     "seconds": time.time() - t_ep})
+        ade_msg = ""
+        if ade_val_dl is not None:
+            ade = evaluate(model, ade_val_dl, device, quiet)
+            log[-1] |= {"ade_loss": ade["loss"], "ade_zero_loss": ade["zero_loss"],
+                        "ade_peak_hit": ade["peak_hit"], "ade_warm_iou": ade["warm_iou"],
+                        "ade_empty_peak": ade["empty_peak"]}
+            log[-1]["seconds"] = time.time() - t_ep
+            ade_msg = (f"  | ADE {ade['loss']:.4f} (zeros {ade['zero_loss']:.4f}) "
+                       f"peak hit {ade['peak_hit']:.2f}")
         mark = ""
         if ev["loss"] < best:
             best = ev["loss"]
@@ -305,7 +419,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             mark = "  (best)"
         print(f"epoch {epoch:3d}  train {train_loss:.4f}  eval {ev['loss']:.4f} "
               f"(all zeros {val_zero:.4f})  peak hit {ev['peak_hit']:.2f}  "
-              f"warm IoU {ev['warm_iou']:.2f}  empty peak {ev['empty_peak']:.2f}  "
+              f"warm IoU {ev['warm_iou']:.2f}  empty peak {ev['empty_peak']:.2f}{ade_msg}  "
               f"{time.time() - t_ep:.0f} s{mark}")
 
         if ev["loss"] < plateau_ref * (1 - args.min_delta):
@@ -316,6 +430,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if epoch == 1 or epoch % args.preview_every == 0 or epoch == args.epochs or stop:
             save_preview(model, val_ds, preview_idx, device, out / f"preview_e{epoch:03d}.png",
                          f"epoch {epoch}: {eval_name} loss {ev['loss']:.4f}", quiet)
+            if ade_ds is not None and ade_val_dl is not None:
+                save_preview(model, ade_ds, ade_preview_idx, device,
+                             out / f"preview_ade_e{epoch:03d}.png",
+                             f"epoch {epoch}: ADE held-out loss {log[-1]['ade_loss']:.4f}",
+                             quiet, names=[f"ADE #{i}" for i in ade_preview_idx])
         if stop:
             print(f"stopping: loss improved by less than {args.min_delta:.0%} "
                   f"in the last {args.patience} epochs")

@@ -10,7 +10,8 @@ Wire format (both directions): every frame is
     header_len bytes of UTF-8 JSON
     payload_len bytes of payload
 Client -> relay headers:
-    {"op": "subscribe", "topics": [{"topic": "/x", "max_rate": 6, "lossless": false}]}
+    {"op": "subscribe", "topics": [{"topic": "/x", "max_rate": 6, "lossless": false,
+                                    "grid_png": false}]}
     {"op": "unsubscribe", "topics": ["/x"]}
     {"op": "list"}                         -> relay answers {"op": "topics", ...}
 Relay -> client headers:
@@ -21,10 +22,24 @@ Relay -> client headers:
       enc "png16"    payload is a 16-bit PNG; header "unit" says "mm" for depth
       enc "json"     payload is the message as JSON
       enc "passthru" payload is a CompressedImage's bytes; header "format"
+      enc "grid"     payload is a PNG of an OccupancyGrid's int8 cells (as uint8 bytes,
+                     row 0 = first row of ``data``); header "info" holds resolution,
+                     width, height and origin. Only for subscriptions with "grid_png";
+                     others get the grid as JSON (~0.5-1 MB per 420x420 costmap).
     {"op": "status", "topic", "state": "waiting"|"subscribed", ...}
 Only the newest message per topic is kept for each client, so a slow Wi-Fi
 link drops old frames instead of building a backlog. "seq" counts messages the
 relay received on that topic, so gaps show where frames were dropped.
+
+Threading: ROS callbacks run on a MultiThreadedExecutor with one mutually exclusive
+callback group per topic: topics run in parallel, so small messages (/odom, /tf)
+never wait behind an image, while each topic's messages stay in order. Images and
+costmaps (when sent as PNG) are only stored in the callback; each such topic has an
+encoder thread that encodes the newest stored message, so a slow encode skips frames
+of that topic only. Those topics are subscribed raw (serialized bytes) and only the
+message the encoder takes is deserialized: building a ~700 KB Python Image for every
+frame, including the skipped ones, was a large share of the relay's CPU. On the robot (load ~16) the single-threaded version received
+/odom and /tf at ~3 Hz instead of 30 and ~77 Hz (2026-12-03).
 
 Usage on the robot: run via run_relay.sh, which sets the same DDS environment
 as glide_launch.service.
@@ -45,8 +60,11 @@ from typing import Any
 import cv2
 import numpy as np
 import rclpy
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.serialization import deserialize_message
 from rosidl_runtime_py.convert import message_to_ordereddict
 from rosidl_runtime_py.utilities import get_message
 
@@ -56,6 +74,8 @@ MAX_HEADER = 1 << 20
 COLOR_ENCODINGS = {"rgb8": 3, "bgr8": 3, "rgba8": 4, "bgra8": 4}
 # Message types that are too large to send as JSON unless asked for explicitly.
 HEAVY_TYPES = {"sensor_msgs/msg/PointCloud2", "sensor_msgs/msg/LaserScan"}
+# Types encoded on a per-topic worker thread instead of in the ROS callback.
+WORKER_TYPES = {"sensor_msgs/msg/Image", "nav_msgs/msg/OccupancyGrid"}
 
 # Best effort + volatile is compatible with every publisher QoS.
 SUB_QOS = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=2,
@@ -122,7 +142,9 @@ def _image_array(msg: Any) -> np.ndarray:
     if msg.is_bigendian:
         dtype = dtype.newbyteorder(">")
     h, w = msg.height, msg.width
-    row: np.ndarray = np.frombuffer(bytes(msg.data), np.uint8).reshape(h, msg.step)  # (H, step) bytes
+    # msg.data is an array.array (rclpy) or bytes: both expose the buffer protocol, so no
+    # copy here; the slice below is copied once.
+    row: np.ndarray = np.frombuffer(msg.data, np.uint8).reshape(h, msg.step)  # (H, step) bytes
     row = row[:, : w * ch * dtype.itemsize]
     arr: np.ndarray = row.copy().view(dtype).reshape((h, w, ch) if ch > 1 else (h, w))
     return arr.astype(dtype.newbyteorder("="), copy=False)
@@ -188,10 +210,48 @@ def encode_image(msg: Any, lossless: bool, quality: int) -> tuple[dict, bytes]:
     return meta, buf.tobytes()
 
 
+def encode_grid(msg: Any) -> tuple[dict, bytes]:
+    """Encode a ``nav_msgs/OccupancyGrid`` as a lossless PNG.
+
+    Parameters
+    ----------
+    msg : nav_msgs.msg.OccupancyGrid
+        Grid with ``data`` row-major, ``info.height`` rows of ``info.width`` cells.
+
+    Returns
+    -------
+    meta : dict
+        ``enc = "grid"``, ``frame_id`` and ``info``: resolution (m/cell), width,
+        height, origin ``{"position": {x, y, z}, "orientation": {x, y, z, w}}``.
+    payload : bytes
+        8-bit grayscale PNG, (height, width), each pixel the cell's int8 value
+        reinterpreted as uint8 (-1 unknown -> 255), so every value survives.
+
+    Notes
+    -----
+    Costmaps are mostly runs of identical values, so the PNG is typically tens of KB
+    where JSON is ~0.5-1 MB for 420 x 420 cells.
+    """
+    h, w = msg.info.height, msg.info.width
+    cells: np.ndarray = np.asarray(msg.data, dtype=np.int8).reshape(h, w)   # (H, W) int8
+    ok, buf = cv2.imencode(".png", cells.view(np.uint8), [cv2.IMWRITE_PNG_COMPRESSION, 3])
+    if not ok:
+        raise ValueError("grid encoding failed")
+    o = msg.info.origin
+    info = {"resolution": msg.info.resolution, "width": w, "height": h,
+            "origin": {"position": {"x": o.position.x, "y": o.position.y, "z": o.position.z},
+                       "orientation": {"x": o.orientation.x, "y": o.orientation.y,
+                                       "z": o.orientation.z, "w": o.orientation.w}}}
+    return {"enc": "grid", "frame_id": msg.header.frame_id, "info": info}, buf.tobytes()
+
+
 def encode_message(msg: Any, type_name: str, lossless: bool,
-                   quality: int) -> tuple[dict, bytes]:
+                   quality: int, grid_png: bool = False) -> tuple[dict, bytes]:
     """Encode any ROS message: images via :func:`encode_image`, CompressedImage
-    passed through, everything else as JSON. Returns (header fields, payload)."""
+    passed through, OccupancyGrid via :func:`encode_grid` if ``grid_png``, everything
+    else as JSON. Returns (header fields, payload)."""
+    if grid_png and type_name == "nav_msgs/msg/OccupancyGrid":
+        return encode_grid(msg)
     if type_name == "sensor_msgs/msg/Image":
         return encode_image(msg, lossless, quality)
     if type_name == "sensor_msgs/msg/CompressedImage":
@@ -238,7 +298,7 @@ class Client:
 
     def __init__(self, sock: socket.socket, addr: tuple[str, int], relay: "Relay") -> None:
         self.sock, self.addr, self.relay = sock, addr, relay
-        self.subs: dict[str, dict] = {}        # topic -> {max_rate, lossless, last_sent}
+        self.subs: dict[str, dict] = {}   # topic -> {max_rate, lossless, grid_png, last_sent}
         self.pending: "OrderedDict[str, list[bytes]]" = OrderedDict()
         self.control: list[bytes] = []
         self.cv = threading.Condition()
@@ -344,10 +404,19 @@ class Relay(Node):
         self.lock = threading.Lock()
         self.peers: list[Client] = []
         self.ros_subs: dict[str, Any] = {}  # topic -> rclpy subscription
+        self.subscribing: set[str] = set()  # topics being subscribed right now (race guard)
         self.types: dict[str, str] = {}
         self.seq: dict[str, int] = {}
         self.wanted: set[str] = set()
         self.errors: dict[str, str] = {}
+        # Worker-encoded topics: newest (msg, recv time, seq, targets) per topic, an event
+        # per topic to wake its encoder thread, and how many stored frames were replaced
+        # before being encoded (skipped).
+        self.latest: dict[str, tuple[Any, float, int, list]] = {}   # msg is raw bytes here
+        self.classes: dict[str, Any] = {}                             # topic -> message class
+        self.events: dict[str, threading.Event] = {}
+        self.skipped: dict[str, int] = {}
+        self.running = True
         self.create_timer(1.0, self._resolve_pending)
         self.create_timer(args.stats_every, self._log_stats) if args.stats_every > 0 else None
         self._last_stats: tuple[float, int] = (time.time(), 0)
@@ -369,6 +438,20 @@ class Relay(Node):
                 self._subscribe_ros(topic, table[topic])
 
     def _subscribe_ros(self, topic: str, type_name: str) -> None:
+        """Subscribe to ``topic`` once. Called from the resolve timer and from client
+        reader threads, which run concurrently: reserve the topic under the lock first,
+        or both create a subscription and every message is counted and sent twice."""
+        with self.lock:
+            if topic in self.ros_subs or topic in self.subscribing:
+                return
+            self.subscribing.add(topic)
+        try:
+            self._create_ros_sub(topic, type_name)
+        finally:
+            with self.lock:
+                self.subscribing.discard(topic)
+
+    def _create_ros_sub(self, topic: str, type_name: str) -> None:
         try:
             cls = get_message(type_name)
         except Exception as exc:  # message package not on this machine
@@ -377,12 +460,25 @@ class Relay(Node):
             with self.lock:
                 self.wanted.discard(topic)
             return
+        with self.lock:
+            self.types[topic] = type_name
+            self.classes[topic] = cls
+            self.seq.setdefault(topic, 0)
+            start_worker = type_name in WORKER_TYPES and topic not in self.events
+            if start_worker:
+                self.events[topic] = threading.Event()
+                self.skipped.setdefault(topic, 0)
+        if start_worker:
+            threading.Thread(target=self._encoder, args=(topic,), daemon=True,
+                             name=f"encode{topic}").start()
         sub = self.create_subscription(cls, topic, lambda m, t=topic: self._on_msg(t, m),
-                                       self._qos_for(topic, type_name))
+                                       self._qos_for(topic, type_name),
+                                       # own group: parallel to other topics, in order
+                                       callback_group=MutuallyExclusiveCallbackGroup(),
+                                       # worker topics: serialized bytes, see _encoder
+                                       raw=type_name in WORKER_TYPES)
         with self.lock:
             self.ros_subs[topic] = sub
-            self.types[topic] = type_name
-            self.seq.setdefault(topic, 0)
         self.get_logger().info(f"subscribed {topic} [{type_name}]")
         self._broadcast_status(topic, "subscribed", type=type_name)
 
@@ -404,7 +500,9 @@ class Relay(Node):
                           durability=DurabilityPolicy.TRANSIENT_LOCAL if latched else DurabilityPolicy.VOLATILE)
 
     def _on_msg(self, topic: str, msg: Any) -> None:
-        """ROS callback: encode once per lossless setting and offer to each client."""
+        """ROS callback: count the message, find the clients that want it now, then
+        either hand it to the topic's encoder thread (images, grids) or encode and
+        offer it right here (small messages)."""
         now = time.time()
         with self.lock:
             self.seq[topic] += 1
@@ -413,13 +511,48 @@ class Relay(Node):
         targets = [(c, s) for c, s in targets if s is not None]
         if not targets:
             return
+        ev = self.events.get(topic)
+        if ev is not None:
+            with self.lock:
+                if topic in self.latest:
+                    self.skipped[topic] += 1          # previous one never got encoded
+                self.latest[topic] = (msg, now, seq, targets)
+            ev.set()
+            return
+        self._deliver(topic, msg, now, seq, targets)
+
+    def _encoder(self, topic: str) -> None:
+        """Thread body for one worker-encoded topic: encode the newest stored message."""
+        ev = self.events[topic]
+        while self.running:
+            if not ev.wait(0.5):
+                continue
+            ev.clear()
+            with self.lock:
+                item = self.latest.pop(topic, None)
+            if item is None:
+                continue
+            raw, now, seq, targets = item
+            try:
+                msg = deserialize_message(raw, self.classes[topic])
+            except Exception as exc:
+                if self.errors.get(topic) != str(exc):
+                    self.errors[topic] = str(exc)
+                    self.get_logger().warning(f"{topic}: cannot deserialize: {exc}")
+                continue
+            self._deliver(topic, msg, now, seq, targets)
+
+    def _deliver(self, topic: str, msg: Any, now: float, seq: int,
+                 targets: list[tuple["Client", dict]]) -> None:
+        """Encode once per (lossless, grid_png) setting and offer to each client."""
         type_name = self.types[topic]
-        encoded: dict[bool, bytes] = {}
+        encoded: dict[tuple[bool, bool], tuple[bytes, bool]] = {}   # key -> (frame, keep_all)
         for client, sub in targets:
-            lossless = bool(sub.get("lossless"))
-            if lossless not in encoded:
+            key = (bool(sub.get("lossless")), bool(sub.get("grid_png")))
+            if key not in encoded:
                 try:
-                    meta, payload = encode_message(msg, type_name, lossless, self.args.jpeg_quality)
+                    meta, payload = encode_message(msg, type_name, key[0],
+                                                   self.args.jpeg_quality, key[1])
                 except Exception as exc:
                     if self.errors.get(topic) != str(exc):
                         self.errors[topic] = str(exc)
@@ -428,8 +561,9 @@ class Relay(Node):
                 header = {"op": "msg", "topic": topic, "type": type_name, "seq": seq,
                           "stamp": _stamp(msg), "recv": now}
                 header.update(meta)
-                encoded[lossless] = pack(header, payload)
-            client.offer(topic, encoded[lossless], now, keep_all=meta["enc"] == "json")
+                encoded[key] = (pack(header, payload), meta["enc"] == "json")
+            frame, keep_all = encoded[key]
+            client.offer(topic, frame, now, keep_all=keep_all)
 
     # --- client side
     def add_client(self, sock: socket.socket, addr: tuple[str, int]) -> None:
@@ -466,7 +600,8 @@ class Relay(Node):
                 topic = spec["topic"]
                 with self.lock:
                     c.subs[topic] = {"max_rate": float(spec.get("max_rate") or 0),
-                                     "lossless": bool(spec.get("lossless")), "last_sent": 0.0}
+                                     "lossless": bool(spec.get("lossless")),
+                                     "grid_png": bool(spec.get("grid_png")), "last_sent": 0.0}
                     self.wanted.add(topic)
                     known = topic in self.ros_subs
                 if known:
@@ -508,8 +643,11 @@ class Relay(Node):
         t0, s0 = self._last_stats
         now = time.time()
         if n:
+            with self.lock:
+                skipped = {t: k for t, k in self.skipped.items() if k}
             self.get_logger().info(f"{n} client(s), {(sent - s0) / (now - t0) / 1e6:.2f} MB/s, "
-                                   f"{len(self.ros_subs)} topic(s)")
+                                   f"{len(self.ros_subs)} topic(s)"
+                                   + (f", encoder skipped (total): {skipped}" if skipped else ""))
         self._last_stats = (now, sent)
 
 
@@ -533,16 +671,34 @@ def main() -> None:
     p.add_argument("--jpeg-quality", type=int, default=90)
     p.add_argument("--stats-every", type=float, default=10.0,
                    help="seconds between throughput log lines (0 = off)")
+    p.add_argument("--threads", type=int, default=4,
+                   help="ROS callback threads (default 4); images are encoded on their own "
+                        "per-topic threads besides these")
     args = p.parse_args()
 
     rclpy.init()
     relay = Relay(args)
     threading.Thread(target=serve, args=(relay, args.host, args.port), daemon=True).start()
+    executor = MultiThreadedExecutor(num_threads=max(1, args.threads))
+    executor.add_node(relay)
     try:
-        rclpy.spin(relay)
-    except KeyboardInterrupt:
-        pass
+        while rclpy.ok():
+            try:
+                executor.spin_once(timeout_sec=0.5)
+            except (KeyboardInterrupt, ExternalShutdownException):
+                break
+            except Exception as exc:
+                if not rclpy.ok():        # rclpy's SIGINT handler shut the context down
+                    print(f"glide_link relay stopping ({type(exc).__name__})", flush=True)
+                    break
+                # A client disconnect destroys unwanted subscriptions from its own thread;
+                # an executor thread may be taking from one at that moment. Harmless.
+                if type(exc).__name__ == "InvalidHandle":
+                    continue
+                raise
     finally:
+        relay.running = False
+        executor.shutdown(timeout_sec=1.0)
         relay.destroy_node()
         rclpy.try_shutdown() if hasattr(rclpy, "try_shutdown") else rclpy.shutdown()
 

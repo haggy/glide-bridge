@@ -11,12 +11,12 @@ hand-written.
 <!-- best_model.py: begin -->
 ## Best affordance model
 
-- **Run:** `2026-11-28_with_1125`
-- **Checkpoint:** `data/runs/2026-11-28_with_1125/best.pt` (32 MB), epoch 24 of 34
-- **Metrics at that epoch:** loss vs zero baseline 0.48 (eval_loss 0.0033 / 0.0070), peak hit 0.94, warm IoU 0.20, empty peak 0.13
-- **Notes:** Retrained with the 2026-11-25 nav-mode bags added to the training data. The model behind the stream demo and `data/nav/dev_samples/1`.
-- **Drive:** [models/2026-11-28_with_1125](https://drive.google.com/drive/folders/1_-6oGBfI4jOfcJtia0xacmnDMgj_VP_9)
-- **Uploaded:** 2026-12-02, sha256 `987717b11432`
+- **Run:** `2026-12-04_with_ade_heatmap`
+- **Checkpoint:** `data/runs/2026-12-04_with_ade_heatmap/best.pt` (32 MB), epoch 27 of 30
+- **Metrics at that epoch:** loss vs zero baseline 0.48 (eval_loss 0.0037 / 0.0077), peak hit 0.92, warm IoU 0.27, empty peak 0.14
+- **Notes:** Glide data of `2026-12-03_with_1126_yoloweight` plus all 9,010 ADE-Affordance training images each epoch (ADE20K 2016). ADE targets keep sit=6 objects only if their class is in `ADE_SEAT_CLASSES` (no floors, beds, grass; issue tracker TD-4) and are peaked like the Glide targets (`seat_heatmap`). lr 1e-4 (default). On the held-out recordings it ties the 12-03 model on peak hit (0.92) and frame AUROC (0.98) and beats it on pixel AP (0.68 vs 0.62) and best IoU (0.50 vs 0.45) (`demos/compare_ooal.py`, `data/plots/compare_ooal_2026-12-04_with_ade_heatmap/`). Weaker on the 11-26 wooden wall benches (peak hit 0.75 vs 0.92 on 06-56-56, a training bag). A rerun at lr 5e-5 (`..._lr_5e-5`) came out the same.
+- **Drive:** [models/2026-12-04_with_ade_heatmap](https://drive.google.com/drive/folders/1M7Y--6OrvVphNzK3LQhp-omvAGvkHSoh)
+- **Uploaded:** 2026-12-05, sha256 `99f4c5e38464`
 
 Use it with `AFFORDANCE_CKPT=data/runs/<run>/best.pt ./demos/stream_demo.sh ...` or `--affordance data/runs/<run>/best.pt`; without one, the viewer loads the newest `best.pt`, which may not be this one.
 
@@ -28,7 +28,10 @@ Scored at each run's lowest `eval_loss` epoch (the saved `best.pt`). Loss vs zer
 
 | Run | Best epoch | Loss vs zero | Peak hit | Warm IoU | Empty peak | best.pt |
 |---|---:|---:|---:|---:|---:|---:|
-| **`2026-11-28_with_1125`** | 24 / 34 | 0.48 | 0.94 | 0.20 | 0.13 | 32 MB |
+| `2026-11-28_with_1125` | 24 / 34 | 0.48 | 0.94 | 0.20 | 0.13 | 32 MB |
+| **`2026-12-04_with_ade_heatmap`** | 27 / 30 | 0.48 | 0.92 | 0.27 | 0.14 | 32 MB |
+| `2026-12-04_with_ade_heatmap_lr_5e-5` | 27 / 30 | 0.48 | 0.92 | 0.23 | 0.13 | 32 MB |
+| `2026-12-03_with_1126_yoloweight` | 30 / 40 | 0.49 | 0.92 | 0.25 | 0.15 | 32 MB |
 | `train_only_1` | 37 / 40 | 0.55 | 0.89 | 0.06 | — | 11 MB |
 | `2026-11-27_14-15-25` | 33 / 43 | 0.56 | 0.91 | 0.20 | 0.13 | 32 MB |
 | `2026-11-26_fold2_val1121_lr_3e-4` | 18 / 19 | 0.60 | 0.86 | 0.02 | 0.27 | 11 MB |
@@ -37,13 +40,14 @@ Scored at each run's lowest `eval_loss` epoch (the saved `best.pt`). Loss vs zer
 | `2026-11-26_lr_1e-3` | 28 / 29 | 0.63 | 0.87 | 0.01 | 0.15 | 11 MB |
 | `2026-11-26_lr_3e-4` | 21 / 31 | 0.64 | 0.85 | 0.01 | 0.13 | 11 MB |
 | `2026-11-27_combined_lr_3e-4` | 17 / 27 | 0.71 | 0.86 | 0.03 | 0.16 | 11 MB |
+| `2026-12-04_with_ade_seats_v2` | 11 / 19 | 0.76 | 0.88 | 0.09 | 0.14 | 32 MB |
 | `2026-11-27_14-01-37` | 54 / 55 | 0.96 | 0.31 | 0.00 | 0.07 | 264 MB |
 <!-- best_model.py: end -->
 
 <!-- bag_descriptions.py: begin -->
 ## Rosbag descriptions
 
-High-level summaries of the MCAP captures in `data/bags/` (updated 2026-12-02). All real bags are
+High-level summaries of the MCAP captures in `data/bags/` (updated 2026-12-03). All real bags are
 from the Glide robot `alpha_033`: 640x360 `rgb8` color and `16UC1` depth (mm), with the camera
 streams thinned on the robot to a few fps (`*_rfps` topics; the replay republishes them without
 the suffix).
@@ -72,6 +76,13 @@ the **Scene** column, **RGB stream** and **Notes** lines are hand-written and ke
 | `rosbag2_alpha_033_2026-11-25_23-29-23` | Classroom, many tables and chairs | 76.6 s | 352 / 305 | 58.7 s | 951 MB |
 | `rosbag2_alpha_033_2026-11-25_23-31-19` | Atrium pillar + armchair, near-static | 10.1 s | 30 / 4 | 5.0 s | 48 MB |
 | `rosbag2_alpha_033_2026-11-25_23-32-14` | Outdoor colonnade | 21.6 s | 102 / 78 | 17.0 s | 255 MB |
+| `rosbag2_alpha_033_2026-11-26_03-56-45` | Lab, office chairs, diff-drive test | 133.9 s | 724 / 624 | 120.7 s | 1898 MB |
+| `rosbag2_alpha_033_2026-11-26_06-55-19` | Lobby, built-in wooden bench | 8.8 s | 28 / 6 | 4.7 s | 58 MB |
+| `rosbag2_alpha_033_2026-11-26_06-56-56` | Long hall, wooden wall benches | 25.9 s | 101 / 78 | 16.8 s | 252 MB |
+| `rosbag2_alpha_033_2026-11-26_06-57-47` | Hall, wooden wall bench | 12.9 s | 58 / 45 | 9.7 s | 147 MB |
+| `rosbag2_alpha_033_2026-11-26_06-58-34` | Wooden bench close-up | 9.3 s | 20 / 16 | 3.3 s | 52 MB |
+| `rosbag2_alpha_033_2026-11-26_07-05-40` | Entrance hall, steel pillar benches | 17.4 s | 101 / 18 | 16.8 s | 182 MB |
+| `rosbag2_alpha_033_2026-11-26_07-06-39` | Entrance hall, steel benches (repeat) | 23.8 s | 91 / 66 | 15.2 s | 230 MB |
 | `synthetic` | Synthetic test pattern | 14.8 s | 90 / 30 | 15.0 s | 138 MB |
 
 ### `rosbag2_alpha_033_2026-11-21_08-29-39`
@@ -384,6 +395,233 @@ the **Scene** column, **RGB stream** and **Notes** lines are hand-written and ke
 | `/tf` | `tf2_msgs/msg/TFMessage` | 1543 | 0.24 |
 | `/tf_static` | `tf2_msgs/msg/TFMessage` | 3 | 0.00 |
 | **Total** | | 4794 | 255 |
+
+### `rosbag2_alpha_033_2026-11-26_03-56-45`
+
+- **RGB stream:** Robotics lab: desks with monitors, blue office chairs, a white folding chair, a robot arm; ends staring at desk drawers up close.
+- **Recorded:** 133.9 s; **video at 6 fps:** 120.7 s (724 up color frames)
+- **File:** 1898 MB
+- **Notes:** Differential-drive test (`/cmd_vel`, `/diff_drive/status`, `/wheels_feedback` recorded). Moving at first, then mostly stationary under a desk for the last third. A person's legs in the first frames. Down color 624 vs up 724.
+
+| Topic | Type | Messages | Size (MB) |
+|---|---|---:|---:|
+| `/camera_down/color/camera_info` | `sensor_msgs/msg/CameraInfo` | 727 | 0.30 |
+| `/camera_down/color/image_raw_rfps` | `sensor_msgs/msg/Image` | 624 | 431 |
+| `/camera_down/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 665 | 0.27 |
+| `/camera_down/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 623 | 287 |
+| `/camera_down/gyro_accel/sample` | `sensor_msgs/msg/Imu` | 5257 | 1.87 |
+| `/camera_down/left_ir/camera_info` | `sensor_msgs/msg/CameraInfo` | 736 | 0.31 |
+| `/camera_down/left_ir/image_raw_rfps` | `sensor_msgs/msg/Image` | 711 | 164 |
+| `/camera_up/color/camera_info` | `sensor_msgs/msg/CameraInfo` | 734 | 0.30 |
+| `/camera_up/color/image_raw_rfps` | `sensor_msgs/msg/Image` | 724 | 500 |
+| `/camera_up/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 702 | 0.29 |
+| `/camera_up/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 688 | 317 |
+| `/camera_up/left_ir/camera_info` | `sensor_msgs/msg/CameraInfo` | 762 | 0.31 |
+| `/camera_up/left_ir/image_raw_rfps` | `sensor_msgs/msg/Image` | 755 | 174 |
+| `/cmd_vel` | `geometry_msgs/msg/Twist` | 487 | 0.03 |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | 2113 | 0.71 |
+| `/diff_drive/status` | `std_msgs/msg/String` | 3168 | 0.92 |
+| `/gps/fix` | `sensor_msgs/msg/NavSatFix` | 128 | 0.02 |
+| `/imu` | `sensor_msgs/msg/Imu` | 1237 | 0.41 |
+| `/local_costmap/costmap` | `nav_msgs/msg/OccupancyGrid` | 592 | 12 |
+| `/odom` | `nav_msgs/msg/Odometry` | 3629 | 2.63 |
+| `/rosout` | `rcl_interfaces/msg/Log` | 424 | 0.09 |
+| `/tf` | `tf2_msgs/msg/TFMessage` | 10248 | 1.58 |
+| `/tf_static` | `tf2_msgs/msg/TFMessage` | 3 | 0.00 |
+| `/wheels_feedback` | `glide_msgs/msg/DriveFeedback` | 3162 | 0.05 |
+| **Total** | | 38899 | 1896 |
+
+### `rosbag2_alpha_033_2026-11-26_06-55-19`
+
+- **RGB stream:** Lobby with a long built-in wooden bench under a donor plaque, dark entrance mats, glass doors and a trash bin.
+- **Recorded:** 8.8 s; **video at 6 fps:** 4.7 s (28 up color frames)
+- **File:** 58 MB
+- **Notes:** Nav mode. Very short; down color only 6 frames (camera dropout).
+
+| Topic | Type | Messages | Size (MB) |
+|---|---|---:|---:|
+| `/camera_down/color/camera_info` | `sensor_msgs/msg/CameraInfo` | 32 | 0.01 |
+| `/camera_down/color/image_raw_rfps` | `sensor_msgs/msg/Image` | 6 | 4.15 |
+| `/camera_down/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 28 | 0.01 |
+| `/camera_down/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 6 | 2.77 |
+| `/camera_down/gyro_accel/sample` | `sensor_msgs/msg/Imu` | 256 | 0.09 |
+| `/camera_down/left_ir/camera_info` | `sensor_msgs/msg/CameraInfo` | 34 | 0.01 |
+| `/camera_down/left_ir/image_raw_rfps` | `sensor_msgs/msg/Image` | 36 | 8.30 |
+| `/camera_up/color/camera_info` | `sensor_msgs/msg/CameraInfo` | 34 | 0.01 |
+| `/camera_up/color/image_raw_rfps` | `sensor_msgs/msg/Image` | 28 | 19 |
+| `/camera_up/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 33 | 0.01 |
+| `/camera_up/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 33 | 15 |
+| `/camera_up/left_ir/camera_info` | `sensor_msgs/msg/CameraInfo` | 30 | 0.01 |
+| `/camera_up/left_ir/image_raw_rfps` | `sensor_msgs/msg/Image` | 30 | 6.91 |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | 126 | 0.04 |
+| `/gps/fix` | `sensor_msgs/msg/NavSatFix` | 6 | 0.00 |
+| `/imu` | `sensor_msgs/msg/Imu` | 54 | 0.02 |
+| `/local_costmap/costmap` | `nav_msgs/msg/OccupancyGrid` | 34 | 0.67 |
+| `/odom` | `nav_msgs/msg/Odometry` | 138 | 0.10 |
+| `/rosout` | `rcl_interfaces/msg/Log` | 86 | 0.02 |
+| `/tf` | `tf2_msgs/msg/TFMessage` | 445 | 0.07 |
+| `/tf_static` | `tf2_msgs/msg/TFMessage` | 3 | 0.00 |
+| **Total** | | 1478 | 58 |
+
+### `rosbag2_alpha_033_2026-11-26_06-56-56`
+
+- **RGB stream:** Long tiled hall with built-in wooden benches along the window wall, wood-panelled end wall with doors, one or two people standing/sitting on the bench.
+- **Recorded:** 25.9 s; **video at 6 fps:** 16.8 s (101 up color frames)
+- **File:** 252 MB
+- **Notes:** Nav mode. Slow drive along the benches. People sitting on the bench in later frames.
+
+| Topic | Type | Messages | Size (MB) |
+|---|---|---:|---:|
+| `/camera_down/color/camera_info` | `sensor_msgs/msg/CameraInfo` | 123 | 0.05 |
+| `/camera_down/color/image_raw_rfps` | `sensor_msgs/msg/Image` | 78 | 54 |
+| `/camera_down/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 110 | 0.04 |
+| `/camera_down/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 81 | 37 |
+| `/camera_down/gyro_accel/sample` | `sensor_msgs/msg/Imu` | 680 | 0.24 |
+| `/camera_down/left_ir/camera_info` | `sensor_msgs/msg/CameraInfo` | 129 | 0.05 |
+| `/camera_down/left_ir/image_raw_rfps` | `sensor_msgs/msg/Image` | 102 | 24 |
+| `/camera_up/color/camera_info` | `sensor_msgs/msg/CameraInfo` | 124 | 0.05 |
+| `/camera_up/color/image_raw_rfps` | `sensor_msgs/msg/Image` | 101 | 70 |
+| `/camera_up/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 94 | 0.04 |
+| `/camera_up/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 85 | 39 |
+| `/camera_up/left_ir/camera_info` | `sensor_msgs/msg/CameraInfo` | 127 | 0.05 |
+| `/camera_up/left_ir/image_raw_rfps` | `sensor_msgs/msg/Image` | 107 | 25 |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | 316 | 0.11 |
+| `/gps/fix` | `sensor_msgs/msg/NavSatFix` | 19 | 0.00 |
+| `/imu` | `sensor_msgs/msg/Imu` | 167 | 0.06 |
+| `/local_costmap/costmap` | `nav_msgs/msg/OccupancyGrid` | 96 | 1.89 |
+| `/odom` | `nav_msgs/msg/Odometry` | 440 | 0.32 |
+| `/rosout` | `rcl_interfaces/msg/Log` | 117 | 0.02 |
+| `/tf` | `tf2_msgs/msg/TFMessage` | 1455 | 0.23 |
+| `/tf_static` | `tf2_msgs/msg/TFMessage` | 3 | 0.00 |
+| **Total** | | 4554 | 252 |
+
+### `rosbag2_alpha_033_2026-11-26_06-57-47`
+
+- **RGB stream:** Same hall: built-in wooden bench under the windows, a door and wall-mounted TV, then a bare corridor.
+- **Recorded:** 12.9 s; **video at 6 fps:** 9.7 s (58 up color frames)
+- **File:** 147 MB
+- **Notes:** Nav mode. Turns away from the bench into a corridor halfway.
+
+| Topic | Type | Messages | Size (MB) |
+|---|---|---:|---:|
+| `/camera_down/color/camera_info` | `sensor_msgs/msg/CameraInfo` | 49 | 0.02 |
+| `/camera_down/color/image_raw_rfps` | `sensor_msgs/msg/Image` | 45 | 31 |
+| `/camera_down/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 44 | 0.02 |
+| `/camera_down/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 44 | 20 |
+| `/camera_down/gyro_accel/sample` | `sensor_msgs/msg/Imu` | 371 | 0.13 |
+| `/camera_down/left_ir/camera_info` | `sensor_msgs/msg/CameraInfo` | 49 | 0.02 |
+| `/camera_down/left_ir/image_raw_rfps` | `sensor_msgs/msg/Image` | 51 | 12 |
+| `/camera_up/color/camera_info` | `sensor_msgs/msg/CameraInfo` | 52 | 0.02 |
+| `/camera_up/color/image_raw_rfps` | `sensor_msgs/msg/Image` | 58 | 40 |
+| `/camera_up/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 59 | 0.02 |
+| `/camera_up/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 62 | 29 |
+| `/camera_up/left_ir/camera_info` | `sensor_msgs/msg/CameraInfo` | 55 | 0.02 |
+| `/camera_up/left_ir/image_raw_rfps` | `sensor_msgs/msg/Image` | 58 | 13 |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | 168 | 0.05 |
+| `/gps/fix` | `sensor_msgs/msg/NavSatFix` | 10 | 0.00 |
+| `/imu` | `sensor_msgs/msg/Imu` | 117 | 0.04 |
+| `/local_costmap/costmap` | `nav_msgs/msg/OccupancyGrid` | 34 | 0.67 |
+| `/odom` | `nav_msgs/msg/Odometry` | 279 | 0.20 |
+| `/rosout` | `rcl_interfaces/msg/Log` | 86 | 0.02 |
+| `/tf` | `tf2_msgs/msg/TFMessage` | 873 | 0.14 |
+| `/tf_static` | `tf2_msgs/msg/TFMessage` | 3 | 0.00 |
+| **Total** | | 2567 | 147 |
+
+### `rosbag2_alpha_033_2026-11-26_06-58-34`
+
+- **RGB stream:** Close-up of the built-in wooden window bench, filling most of the frame.
+- **Recorded:** 9.3 s; **video at 6 fps:** 3.3 s (20 up color frames)
+- **File:** 52 MB
+- **Notes:** Nav mode. Nearly stationary in front of the bench; very short.
+
+| Topic | Type | Messages | Size (MB) |
+|---|---|---:|---:|
+| `/camera_down/color/camera_info` | `sensor_msgs/msg/CameraInfo` | 14 | 0.01 |
+| `/camera_down/color/image_raw_rfps` | `sensor_msgs/msg/Image` | 16 | 11 |
+| `/camera_down/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 18 | 0.01 |
+| `/camera_down/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 16 | 7.37 |
+| `/camera_down/gyro_accel/sample` | `sensor_msgs/msg/Imu` | 126 | 0.04 |
+| `/camera_down/left_ir/camera_info` | `sensor_msgs/msg/CameraInfo` | 17 | 0.01 |
+| `/camera_down/left_ir/image_raw_rfps` | `sensor_msgs/msg/Image` | 17 | 3.92 |
+| `/camera_up/color/camera_info` | `sensor_msgs/msg/CameraInfo` | 20 | 0.01 |
+| `/camera_up/color/image_raw_rfps` | `sensor_msgs/msg/Image` | 20 | 14 |
+| `/camera_up/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 22 | 0.01 |
+| `/camera_up/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 22 | 10 |
+| `/camera_up/left_ir/camera_info` | `sensor_msgs/msg/CameraInfo` | 22 | 0.01 |
+| `/camera_up/left_ir/image_raw_rfps` | `sensor_msgs/msg/Image` | 21 | 4.84 |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | 68 | 0.02 |
+| `/gps/fix` | `sensor_msgs/msg/NavSatFix` | 6 | 0.00 |
+| `/imu` | `sensor_msgs/msg/Imu` | 51 | 0.02 |
+| `/local_costmap/costmap` | `nav_msgs/msg/OccupancyGrid` | 16 | 0.32 |
+| `/odom` | `nav_msgs/msg/Odometry` | 113 | 0.08 |
+| `/rosout` | `rcl_interfaces/msg/Log` | 61 | 0.01 |
+| `/tf` | `tf2_msgs/msg/TFMessage` | 441 | 0.07 |
+| `/tf_static` | `tf2_msgs/msg/TFMessage` | 3 | 0.00 |
+| **Total** | | 1110 | 52 |
+
+### `rosbag2_alpha_033_2026-11-26_07-05-40`
+
+- **RGB stream:** Entrance hall: curved stainless-steel benches around a pillar by glass doors, wall TV, display cases, then a long corridor.
+- **Recorded:** 17.4 s; **video at 6 fps:** 16.8 s (101 up color frames)
+- **File:** 182 MB
+- **Notes:** Nav mode. Down color only 18 frames vs 101 up (down camera dropout).
+
+| Topic | Type | Messages | Size (MB) |
+|---|---|---:|---:|
+| `/camera_down/color/camera_info` | `sensor_msgs/msg/CameraInfo` | 69 | 0.03 |
+| `/camera_down/color/image_raw_rfps` | `sensor_msgs/msg/Image` | 18 | 12 |
+| `/camera_down/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 76 | 0.03 |
+| `/camera_down/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 17 | 7.83 |
+| `/camera_down/gyro_accel/sample` | `sensor_msgs/msg/Imu` | 657 | 0.23 |
+| `/camera_down/left_ir/camera_info` | `sensor_msgs/msg/CameraInfo` | 76 | 0.03 |
+| `/camera_down/left_ir/image_raw_rfps` | `sensor_msgs/msg/Image` | 86 | 20 |
+| `/camera_up/color/camera_info` | `sensor_msgs/msg/CameraInfo` | 86 | 0.04 |
+| `/camera_up/color/image_raw_rfps` | `sensor_msgs/msg/Image` | 101 | 70 |
+| `/camera_up/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 88 | 0.04 |
+| `/camera_up/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 99 | 46 |
+| `/camera_up/left_ir/camera_info` | `sensor_msgs/msg/CameraInfo` | 88 | 0.04 |
+| `/camera_up/left_ir/image_raw_rfps` | `sensor_msgs/msg/Image` | 104 | 24 |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | 266 | 0.09 |
+| `/gps/fix` | `sensor_msgs/msg/NavSatFix` | 15 | 0.00 |
+| `/imu` | `sensor_msgs/msg/Imu` | 140 | 0.05 |
+| `/local_costmap/costmap` | `nav_msgs/msg/OccupancyGrid` | 60 | 1.18 |
+| `/odom` | `nav_msgs/msg/Odometry` | 483 | 0.35 |
+| `/rosout` | `rcl_interfaces/msg/Log` | 110 | 0.02 |
+| `/tf` | `tf2_msgs/msg/TFMessage` | 1294 | 0.20 |
+| `/tf_static` | `tf2_msgs/msg/TFMessage` | 3 | 0.00 |
+| **Total** | | 3936 | 182 |
+
+### `rosbag2_alpha_033_2026-11-26_07-06-39`
+
+- **RGB stream:** Same entrance hall from another angle: curved steel benches by the glass doors and pillar, display cases, then a glossy corridor.
+- **Recorded:** 23.8 s; **video at 6 fps:** 15.2 s (91 up color frames)
+- **File:** 230 MB
+- **Notes:** Nav mode.
+
+| Topic | Type | Messages | Size (MB) |
+|---|---|---:|---:|
+| `/camera_down/color/camera_info` | `sensor_msgs/msg/CameraInfo` | 74 | 0.03 |
+| `/camera_down/color/image_raw_rfps` | `sensor_msgs/msg/Image` | 66 | 46 |
+| `/camera_down/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 76 | 0.03 |
+| `/camera_down/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 67 | 31 |
+| `/camera_down/gyro_accel/sample` | `sensor_msgs/msg/Imu` | 674 | 0.24 |
+| `/camera_down/left_ir/camera_info` | `sensor_msgs/msg/CameraInfo` | 69 | 0.03 |
+| `/camera_down/left_ir/image_raw_rfps` | `sensor_msgs/msg/Image` | 83 | 19 |
+| `/camera_up/color/camera_info` | `sensor_msgs/msg/CameraInfo` | 75 | 0.03 |
+| `/camera_up/color/image_raw_rfps` | `sensor_msgs/msg/Image` | 91 | 63 |
+| `/camera_up/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 85 | 0.03 |
+| `/camera_up/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 97 | 45 |
+| `/camera_up/left_ir/camera_info` | `sensor_msgs/msg/CameraInfo` | 81 | 0.03 |
+| `/camera_up/left_ir/image_raw_rfps` | `sensor_msgs/msg/Image` | 106 | 24 |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | 308 | 0.10 |
+| `/gps/fix` | `sensor_msgs/msg/NavSatFix` | 16 | 0.00 |
+| `/imu` | `sensor_msgs/msg/Imu` | 190 | 0.06 |
+| `/local_costmap/costmap` | `nav_msgs/msg/OccupancyGrid` | 65 | 1.28 |
+| `/odom` | `nav_msgs/msg/Odometry` | 443 | 0.32 |
+| `/rosout` | `rcl_interfaces/msg/Log` | 119 | 0.02 |
+| `/tf` | `tf2_msgs/msg/TFMessage` | 1437 | 0.23 |
+| `/tf_static` | `tf2_msgs/msg/TFMessage` | 3 | 0.00 |
+| **Total** | | 4225 | 230 |
 
 ### `synthetic`
 

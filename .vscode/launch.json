@@ -19,6 +19,21 @@
             "justMyCode": true
         },
         {
+            // Dataset module's __main__ (Ade20kDataset smoke test): uv venv, no ROS. cwd is
+            // src/model because DEFAULT_ADE20K_PATH is Path.cwd().parent.parent / "data/...";
+            // PYTHONPATH keeps `src` importable from there.
+            "name": "Dataset (src/model/dataset.py)",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "src.model.dataset",
+            "args": [],
+            "cwd": "${workspaceFolder}/src/model",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "env": {"PYTHONPATH": "${workspaceFolder}"},
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
             // Scratch script (BEV -> costmap math): uv venv, no ROS. PYTHONPATH lets
             // `from src...` resolve when it runs as a plain script.
             "name": "math_scratch.py",
