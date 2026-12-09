@@ -147,17 +147,25 @@ class HistoryPoint:
     h_robot: float
     spline_min_h: float
     success: bool
+    v_nom: float = math.nan      # person's speed, m/s
+    v_safe: float = math.nan     # after the filter (braked), m/s
 
 
 def draw_history(ax_w: matplotlib.axes.Axes, ax_h: matplotlib.axes.Axes,
                  hist: Sequence[HistoryPoint], window_s: float | None = 30.0,
-                 lw: float = 1.0, title: bool = True) -> None:
+                 lw: float = 1.0, title: bool = True,
+                 ax_v: matplotlib.axes.Axes | None = None, v_max: float | None = None
+                 ) -> None:
     """Command (top) and clearance (bottom) over the last ``window_s`` seconds.
 
     Parameters
     ----------
     ax_w, ax_h : matplotlib.axes.Axes
         Cleared axes for the yaw rate and the barrier.
+    ax_v : matplotlib.axes.Axes, optional
+        Axes for the speed: the person's and the filtered (braked) one.
+    v_max : float, optional
+        Speed limit drawn on ``ax_v``, m/s.
     hist : sequence of HistoryPoint
         Oldest first.
     window_s : float, optional
@@ -194,6 +202,15 @@ def draw_history(ax_w: matplotlib.axes.Axes, ax_h: matplotlib.axes.Axes,
         span = "whole sequence" if window_s is None else f"last {window_s:.0f} s"
         ax_w.set_title(f"command and clearance, {span} "
                        f"(path found in {sum(ok)}/{len(ok)} plans)", fontsize=9)
+    if ax_v is not None:
+        ax_v.plot(t, [q.v_nom for q in pts], color="0.5", lw=2 * lw, label="person")
+        ax_v.plot(t, [q.v_safe for q in pts], color=SPLINE_COLOR, lw=2 * lw, ls="--",
+                  label="after safety filter")
+        if v_max is not None:
+            ax_v.axhline(v_max, color=UNSAFE_COLOR, lw=1 * lw, ls="--")
+        ax_v.set_ylabel("$v$ (m/s)")
+        ax_v.set_ylim(bottom=0)
+        ax_v.legend(loc="lower left", ncol=2, frameon=False)   # speeds sit near the top
     ax_h.plot(t, [q.h_robot for q in pts], color=ROBOT_COLOR, lw=2 * lw, label="$h$ at robot")
     sm = [q.spline_min_h if math.isfinite(q.spline_min_h) else np.nan for q in pts]
     ax_h.plot(t, sm, color=SPLINE_COLOR, lw=2 * lw, label="min $h$ on spline")
@@ -201,7 +218,7 @@ def draw_history(ax_w: matplotlib.axes.Axes, ax_h: matplotlib.axes.Axes,
     ax_h.set_ylabel("$h$ (m)")
     ax_h.set_xlabel(xlabel)
     ax_h.legend(loc="upper left", frameon=False)
-    for a in (ax_w, ax_h):
+    for a in (ax_w, ax_h) if ax_v is None else (ax_w, ax_v, ax_h):
         a.set_xlim(*xlim)
         a.grid(True, color="0.92", lw=0.6 * lw)
         for sp in ("top", "right"):

@@ -235,7 +235,9 @@ def summarize(results: list[FrameResult]) -> dict[str, float]:
         ``frames``, ``with_goal``, ``success_rate`` (of frames with a goal),
         ``rrt_ms_median``, ``total_ms_median``, ``length_m_median``, ``min_h_median``
         (successful frames), ``collision_frames`` (successful frames whose spline has
-        ``h < 0`` anywhere), ``goal_valid_rate`` (of successful frames).
+        ``h < 0`` anywhere), ``goal_valid_rate`` (of successful frames),
+        ``braked_rate`` / ``steered_rate`` (frames with a goal whose tracking command the
+        filter slowed / turned differently).
     """
     g = [r for r in results if r.has_goal]
     s = [r for r in g if r.success]
@@ -250,4 +252,7 @@ def summarize(results: list[FrameResult]) -> dict[str, float]:
             "length_m_median": med([r.length_m for r in s]),
             "min_h_median": med([r.min_h for r in s]),
             "collision_frames": sum(r.collisions > 0 for r in s),
-            "goal_valid_rate": sum(r.goal_valid for r in s) / len(s) if s else math.nan}
+            "goal_valid_rate": sum(r.goal_valid for r in s) / len(s) if s else math.nan,
+            "braked_rate": sum(r.v_safe < r.speed - 1e-3 for r in g) / len(g) if g else math.nan,
+            "steered_rate": (sum(abs(r.omega_safe - r.omega_nom) > 1e-3 for r in g) / len(g)
+                             if g else math.nan)}

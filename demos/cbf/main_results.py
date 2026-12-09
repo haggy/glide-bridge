@@ -20,7 +20,8 @@ Outputs in ``--out`` (default ``figures/`` next to ``data/``):
   CBF-RRT tree, branch and path spline; the same zoomed on the robot.
 - ``fig_legend.pdf``: the legend of the costmap panels (text width).
 - ``fig_seeds_0.pdf`` .. ``fig_seeds_2.pdf``: the same frame planned with three seeds.
-- ``fig_sequence.pdf``: yaw rate (nominal vs filtered) and clearance over a whole bag.
+- ``fig_sequence.pdf``: yaw rate and speed (nominal vs filtered) and clearance over a
+  whole bag.
 - ``fig_approach_ok.pdf``, ``fig_approach_fail.pdf``: approach problems (start pose
   :data:`APPROACH_LEAD_S` before the seat frame) from the hallway bag, one solved and one
   not, with the person's actual walk.
@@ -28,20 +29,30 @@ Outputs in ``--out`` (default ``figures/`` next to ``data/``):
 - ``table_metrics.tex`` (booktabs) and ``metrics.csv``: per-scene success rate, planning
   time, path length, clearance, collisions, goal validity (plans from the current pose).
 - ``table_approach.tex`` and ``approach.csv``: the same for approach problems.
+- ``table_filters.tex`` and ``filters.csv``: No-Op vs CBF, all scenes pooled, for both
+  kinds of problem (success, time, length, clearance, collisions, how often it braked).
+- ``fig_cbf_sweep.pdf``: approach success, spline collisions and braking vs the CBF's
+  look-ahead ``l`` for three gains ``alpha``, with the No-Op baseline.
 - ``results.json``: every number quoted in captions/text (chosen frame, seeds, totals).
 
 Notes
 -----
 Randomness is fixed (RRT seed 0 unless stated), so reruns give the same figures except
-for timings, which depend on the machine. The figures use the No-Op filter
-(:class:`src.planner_cbf.safety.NoOpFilter`) by default; ``--filter cbf`` uses
-:class:`src.planner_cbf.safety.LookaheadCBF`.
+for timings, which depend on the machine. The figures use the CBF
+(:class:`src.planner_cbf.safety.LookaheadCBF`, default parameters) unless ``--filter
+noop``; the No-Op filter (:class:`src.planner_cbf.safety.NoOpFilter`) is the baseline
+of the comparison table and the sweep.
+
+The planning runs are spread over ``--jobs`` processes (default: half the CPU threads),
+so the timings are measured with other runs in parallel; ``--jobs 1`` for clean timings.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import os
+from concurrent.futures import ProcessPoolExecutor
 import json
 import math
 import sys
@@ -108,6 +119,49 @@ APPROACH_FAIL: tuple[int, int] | None = (158, 166)   # armchairs behind a narrow
 APPROACH_LENGTH_M: tuple[float, float] = (3.0, 5.0)  # path length range for the ok example, m
 LEADS_S: tuple[float, ...] = (1.0, 2.0, 3.0, 4.0)    # lead-time sweep, s
 SCENE_COLORS: tuple[str, ...] = ("#2f6fd6", "#e8871e", "#2ca02c", "#8e44ad")  # SCENES order
+# CBF parameter sweep (approach problems; kappa at its default).
+SWEEP_L_M: tuple[float, ...] = (0.25, 0.5, 0.75, 1.0, 1.5)   # look-ahead l, m
+SWEEP_ALPHA: tuple[float, ...] = (0.5, 1.0, 2.0)            # class-K gain, 1/s
+ALPHA_COLORS: tuple[str, ...] = ("#2f6fd6", "#e8871e", "#2ca02c")
+BASELINE: str = "noop"
+
+
+# --- planning runs, in worker processes -----------------------------------------------
+
+# A job: (bag folder, max frames or None, "current" | "approach", lead s, filter, params).
+Job = tuple[str, "int | None", str, float, str, tuple[tuple[str, float], ...]]
+_FRAMES: dict[tuple[str, int | None], FrameSet] = {}
+
+
+def _frames(folder: str, max_frames: int | None) -> FrameSet:
+    """Frames of a bag (cached per process), cut to ``max_frames``."""
+    key = (folder, max_frames)
+    if key not in _FRAMES:
+        fs = load_frames(Path(folder))
+        if max_frames is not None:
+            n = max_frames
+            fs = replace(fs, t=fs.t[:n], occupancy=fs.occupancy[:n], origin=fs.origin[:n],
+                         pose=fs.pose[:n], speed=fs.speed[:n])
+        _FRAMES[key] = fs
+    return _FRAMES[key]
+
+
+def _run(job: Job) -> list[FrameResult]:
+    """Plan one bag with one filter: current-pose frames or approach problems."""
+    folder, max_frames, kind, lead, name, params = job
+    fs = _frames(folder, max_frames)
+    safety = make_filter(name, **dict(params))
+    if kind == "current":
+        return run_sequence(fs, safety, GlideLimits(), RRTParams())
+    return run_approaches(fs, safety, GlideLimits(), RRTParams(), lead)
+
+
+def run_jobs(jobs: list[Job], n_proc: int) -> list[list[FrameResult]]:
+    """:func:`_run` on every job, in ``n_proc`` processes (results in job order)."""
+    if n_proc <= 1:
+        return [_run(j) for j in jobs]
+    with ProcessPoolExecutor(n_proc) as ex:
+        return list(ex.map(_run, jobs))
 
 
 def pick_example(fs: FrameSet, results: list[FrameResult]) -> int:
@@ -196,15 +250,19 @@ def fig_sequence(results: list[FrameResult], out: Path) -> None:
     # Frames without a goal or a path have no command: NaN breaks the lines there.
     nan = float("nan")
     hist = [HistoryPoint(r.t, r.omega_nom if r.success else nan,
-                         r.omega_safe if r.success else nan, r.h_robot, r.min_h, r.success)
+                         r.omega_safe if r.success else nan, r.h_robot, r.min_h, r.success,
+                         r.speed if r.success else nan, r.v_safe if r.success else nan)
             for r in results]
-    fig, (ax_w, ax_h) = plt.subplots(2, 1, figsize=(paper_style.COLUMN_IN, 2.4), sharex=True)
-    draw_history(ax_w, ax_h, hist, window_s=None, lw=paper_style.LW, title=False)
+    fig, (ax_w, ax_v, ax_h) = plt.subplots(3, 1, figsize=(paper_style.COLUMN_IN, 3.4),
+                                           sharex=True)
+    draw_history(ax_w, ax_h, hist, window_s=None, lw=paper_style.LW, title=False, ax_v=ax_v,
+                 v_max=GlideLimits().v_max)
     ax_w.set_xlabel("")
-    for a in (ax_w, ax_h):
+    ax_v.set_xlabel("")
+    for a in (ax_w, ax_v, ax_h):
         a.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, frameon=False,
                  borderaxespad=0.1, handlelength=1.8)
-    fig.align_ylabels([ax_w, ax_h])
+    fig.align_ylabels([ax_w, ax_v, ax_h])
     fig.tight_layout(h_pad=0.4)
     paper_style.save(fig, out / "fig_sequence")
     plt.close(fig)
@@ -257,16 +315,6 @@ def fig_approach(fs: FrameSet, pair: tuple[int, int], stem: str, out: Path,
             "min_h_m": round(p.spline_min_h, 3), "rrt_ms": round(p.ms["rrt"], 1)}
 
 
-def lead_sweep(sets: dict[str, FrameSet], safety_name: str
-               ) -> dict[str, dict[float, list[FrameResult]]]:
-    """Approach results for every scene and lead time in :data:`LEADS_S` and
-    :data:`APPROACH_LEAD_S`."""
-    safety = make_filter(safety_name)
-    leads = sorted({*LEADS_S, APPROACH_LEAD_S})
-    return {b: {ld: run_approaches(fs, safety, GlideLimits(), RRTParams(), ld) for ld in leads}
-            for b, fs in sets.items()}
-
-
 def fig_approach_lead(sweep: dict[str, dict[float, dict[str, float]]], out: Path) -> None:
     """Success rate and median path length vs lead time, one line per scene (column)."""
     fig, (ax_s, ax_l) = plt.subplots(2, 1, figsize=(paper_style.COLUMN_IN, 2.4), sharex=True)
@@ -286,6 +334,66 @@ def fig_approach_lead(sweep: dict[str, dict[float, dict[str, float]]], out: Path
     fig.align_ylabels([ax_s, ax_l])
     fig.tight_layout(h_pad=0.4)
     paper_style.save(fig, out / "fig_approach_lead")
+    plt.close(fig)
+
+
+def table_filters(rows: dict[tuple[str, str], list[FrameResult]], out: Path
+                  ) -> dict[str, dict[str, float]]:
+    """``table_filters.tex`` and ``filters.csv``: filters x problem kinds, scenes pooled.
+
+    ``rows`` maps (problem kind label, filter name) to the pooled results.
+    """
+    sums = {f"{k} / {f}": summarize(r) for (k, f), r in rows.items()}
+    with open(out / "filters.csv", "w", newline="") as fh:
+        wr = csv.writer(fh)
+        keys = list(next(iter(sums.values())))
+        wr.writerow(["problems / filter", *keys])
+        for name, sm in sums.items():
+            wr.writerow([name, *[sm[k] for k in keys]])
+    label = {"noop": "No-Op", "cbf": "CBF"}
+    lines = [r"\begin{tabular}{llrrrrrr}", r"\toprule",
+             r"Problems & Filter & Success & RRT (ms) & Length (m) & min $h$ (m) & Coll. "
+             r"& Braked \\", r"\midrule"]
+    prev = None
+    for (k, f), r in rows.items():
+        sm = summarize(r)
+        if prev is not None and k != prev:
+            lines.append(r"\midrule")
+        lines.append(f"{k if k != prev else ''} & {label.get(f, f)} & "
+                     f"{_fmt(100 * sm['success_rate'], 0)}\\% & {_fmt(sm['rrt_ms_median'], 1)} & "
+                     f"{_fmt(sm['length_m_median'], 2)} & {_fmt(sm['min_h_median'], 2)} & "
+                     f"{sm['collision_frames']} & {_fmt(100 * sm['braked_rate'], 0)}\\% \\\\")
+        prev = k
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    (out / "table_filters.tex").write_text("\n".join(lines) + "\n")
+    return sums
+
+
+def fig_cbf_sweep(sweep: dict[tuple[float, float], dict[str, float]],
+                  base: dict[str, float], out: Path) -> None:
+    """Approach success, spline collisions and braking vs ``l``, one line per ``alpha``."""
+    fig, axs = plt.subplots(3, 1, figsize=(paper_style.COLUMN_IN, 3.2), sharex=True)
+    panels = (("success_rate", 100.0, "success (%)"),
+              ("collision_frames", 1.0, "spline $h<0$"),
+              ("braked_rate", 100.0, "braked (%)"))
+    for ax, (key, scale, ylabel) in zip(axs, panels):
+        for al, c in zip(SWEEP_ALPHA, ALPHA_COLORS):
+            ax.plot(SWEEP_L_M, [scale * sweep[(l_m, al)][key] for l_m in SWEEP_L_M],
+                    color=c, lw=2 * paper_style.LW, marker="o", ms=3,
+                    label=f"CBF, $\\alpha$ = {al:g} s$^{{-1}}$")
+        ax.axhline(scale * base[key], color="0.5", lw=2 * paper_style.LW, ls="--",
+                   label="No-Op")
+        ax.set_ylabel(ylabel)
+        ax.grid(True, lw=0.3, color="0.85")
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+    axs[-1].set_xlabel("look-ahead $l$ (m)")
+    axs[-1].set_xticks(list(SWEEP_L_M))
+    axs[0].legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, frameon=False,
+                  borderaxespad=0.1, handlelength=1.8)
+    fig.align_ylabels(list(axs))
+    fig.tight_layout(h_pad=0.4)
+    paper_style.save(fig, out / "fig_cbf_sweep")
     plt.close(fig)
 
 
@@ -331,39 +439,59 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--out", type=Path, default=ROOT / "figures")
     p.add_argument("--frames", type=Path, default=FRAMES_DIR)
-    p.add_argument("--filter", default="noop", choices=sorted(FILTERS))
+    p.add_argument("--filter", default="cbf", choices=sorted(FILTERS),
+                   help="filter of the figures and per-scene tables (default cbf)")
     p.add_argument("--max-frames", type=int, default=None,
                    help="plan at most this many frames per bag (quick check)")
+    p.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2),
+                   help="planning processes (1: serial, clean timings)")
     args = p.parse_args(argv)
     t0 = time.perf_counter()
     paper_style.apply()
     args.out.mkdir(parents=True, exist_ok=True)
 
-    sets: dict[str, FrameSet] = {}
+    bags = [b for b in SCENES if (args.frames / b / "frames.npz").exists()]
     for b in SCENES:
-        if (args.frames / b / "frames.npz").exists():
-            sets[b] = load_frames(args.frames / b)
-        else:
+        if b not in bags:
             print(f"warning: no frames for {b} in {args.frames}", file=sys.stderr)
-    if EXAMPLE_BAG not in sets:
+    if EXAMPLE_BAG not in bags:
         print(f"error: {args.frames / EXAMPLE_BAG} is needed", file=sys.stderr)
         return 1
-    safety = make_filter(args.filter)
-    per_bag: dict[str, list[FrameResult]] = {}
-    for b, fs in sets.items():
-        if args.max_frames is not None:
-            fs = replace(fs, t=fs.t[:args.max_frames], occupancy=fs.occupancy[:args.max_frames],
-                         origin=fs.origin[:args.max_frames], pose=fs.pose[:args.max_frames],
-                         speed=fs.speed[:args.max_frames])
-            sets[b] = fs
-        per_bag[b] = run_sequence(fs, safety, GlideLimits(), RRTParams())
-        print(f"planned {SCENES[b]}: {len(fs)} frames", flush=True)
+    mf = args.max_frames
+    sets = {b: _frames(str(args.frames / b), mf) for b in bags}
 
-    pinned = args.max_frames is None          # a quick check has too few frames for the pins
-    i = EXAMPLE_FRAME if EXAMPLE_FRAME is not None and pinned else pick_example(sets[EXAMPLE_BAG],
-                                                                    per_bag[EXAMPLE_BAG])
-    results: dict[str, object] = {"filter": safety.name,
-                                  "limits": asdict(GlideLimits()), "rrt": asdict(RRTParams())}
+    # Every planning run, in parallel: (key, job).
+    cbf_default = make_filter("cbf")
+    keyed: list[tuple[tuple[object, ...], Job]] = []
+    for b in bags:
+        fd = str(args.frames / b)
+        for name in dict.fromkeys((args.filter, BASELINE)):
+            keyed.append((("current", name, b), (fd, mf, "current", 0.0, name, ())))
+            keyed.append((("approach", name, b, APPROACH_LEAD_S),
+                          (fd, mf, "approach", APPROACH_LEAD_S, name, ())))
+        for ld in LEADS_S:
+            if ld != APPROACH_LEAD_S:
+                keyed.append((("approach", args.filter, b, ld),
+                              (fd, mf, "approach", ld, args.filter, ())))
+        for l_m in SWEEP_L_M:
+            for al in SWEEP_ALPHA:
+                keyed.append((("sweep", l_m, al, b),
+                              (fd, mf, "approach", APPROACH_LEAD_S, "cbf",
+                               (("lookahead_m", l_m), ("alpha", al)))))
+    print(f"planning {len(keyed)} runs in {args.jobs} processes ...", flush=True)
+    res = dict(zip([k for k, _ in keyed], run_jobs([j for _, j in keyed], args.jobs)))
+    print(f"planned in {time.perf_counter() - t0:.0f} s", flush=True)
+
+    safety = make_filter(args.filter)
+    per_bag = {b: res[("current", args.filter, b)] for b in bags}
+    pinned = mf is None                       # a quick check has too few frames for the pins
+    i = EXAMPLE_FRAME if EXAMPLE_FRAME is not None and pinned else pick_example(
+        sets[EXAMPLE_BAG], per_bag[EXAMPLE_BAG])
+    results: dict[str, object] = {
+        "filter": safety.name, "filter_params": asdict(safety) if args.filter == "cbf" else {},
+        "limits": asdict(GlideLimits()), "rrt": asdict(RRTParams())}
+    if isinstance(results["filter_params"], dict):
+        results["filter_params"].pop("last", None)
     results["example"] = fig_pipeline(sets[EXAMPLE_BAG], i, args.out, args.filter)
     fig_legend(args.out)
     results["seeds"] = fig_seeds(sets[EXAMPLE_BAG], i, args.out, args.filter)
@@ -372,39 +500,55 @@ def main(argv: list[str] | None = None) -> int:
     results["metrics"] = {SCENES.get(b, b): s for b, s in sums.items()}
 
     # Approach problems: plan from the pose APPROACH_LEAD_S before each seat frame.
-    runs = lead_sweep(sets, args.filter)
-    appr = {b: by_lead[APPROACH_LEAD_S] for b, by_lead in runs.items()}
+    appr = {b: res[("approach", args.filter, b, APPROACH_LEAD_S)] for b in bags}
     asums = table_metrics(appr, args.out, "table_approach", "approach", "Problems")
     walked = [float(np.linalg.norm(fs.pose[r.index, :2] - fs.pose[r.start, :2]))
               for b, fs in sets.items() for r in appr[b]]
     results["approach"] = {"lead_s": APPROACH_LEAD_S,
                            "metrics": {SCENES.get(b, b): s for b, s in asums.items()},
                            "start_to_goal_frame_m_median": float(np.median(walked))}
-    if APPROACH_BAG in sets:
-        ok, fail = pick_approaches(sets[APPROACH_BAG], appr[APPROACH_BAG])
-        if pinned:
-            ok, fail = APPROACH_OK or ok, APPROACH_FAIL or fail
-        results["approach"]["ok"] = fig_approach(sets[APPROACH_BAG], ok, "fig_approach_ok",
-                                                 args.out, args.filter)
-        fail = fail or ok
-        results["approach"]["fail"] = fig_approach(sets[APPROACH_BAG], fail,
-                                                   "fig_approach_fail", args.out, args.filter)
-    sweep = {b: {ld: summarize(r) for ld, r in by_lead.items() if ld in LEADS_S}
-             for b, by_lead in runs.items()}
-    fig_approach_lead(sweep, args.out)
+    ok, fail = pick_approaches(sets[APPROACH_BAG], appr[APPROACH_BAG])
+    if pinned:
+        ok, fail = APPROACH_OK or ok, APPROACH_FAIL or fail
+    results["approach"]["ok"] = fig_approach(sets[APPROACH_BAG], ok, "fig_approach_ok",
+                                             args.out, args.filter)
+    results["approach"]["fail"] = fig_approach(sets[APPROACH_BAG], fail or ok,
+                                               "fig_approach_fail", args.out, args.filter)
+    lead_sums = {b: {ld: summarize(res[("approach", args.filter, b, ld)]) for ld in LEADS_S}
+                 for b in bags}
+    fig_approach_lead(lead_sums, args.out)
     results["approach"]["lead_sweep"] = {SCENES.get(b, b): {str(k): v for k, v in d.items()}
-                                         for b, d in sweep.items()}
+                                         for b, d in lead_sums.items()}
+
+    # No-Op vs CBF, and the CBF parameter sweep.
+    def pooled(*key: object) -> list[FrameResult]:
+        return [r for b in bags for r in res[(key[0], key[1], b, *key[2:])]]
+
+    rows = {(kind, name): pooled(kind, name, *extra)
+            for kind, extra in (("current", ()), ("approach", (APPROACH_LEAD_S,)))
+            for name in dict.fromkeys((BASELINE, args.filter))}
+    rows = {(("Current pose" if k == "current" else f"Approach ({APPROACH_LEAD_S:g} s)"), f): r
+            for (k, f), r in rows.items()}
+    results["filters"] = table_filters(rows, args.out)
+    sweep = {(l_m, al): summarize([r for b in bags for r in res[("sweep", l_m, al, b)]])
+             for l_m in SWEEP_L_M for al in SWEEP_ALPHA}
+    base = summarize(pooled("approach", BASELINE, APPROACH_LEAD_S))
+    fig_cbf_sweep(sweep, base, args.out)
+    results["cbf_sweep"] = {"kappa": cbf_default.kappa,  # type: ignore[attr-defined]
+                            "runs": [{"lookahead_m": l_m, "alpha": al, **sm}
+                                     for (l_m, al), sm in sweep.items()]}
+
     results["frames_meta"] = {SCENES[b]: fs.meta for b, fs in sets.items()}
     (args.out / "results.json").write_text(json.dumps(results, indent=2, default=float) + "\n")
     a = sums["all"]
-    print(f"all scenes: {a['with_goal']}/{a['frames']} frames with a goal, success "
-          f"{100 * a['success_rate']:.0f}%, {a['collision_frames']} with spline h < 0; "
+    print(f"[{safety.name}] all scenes: {a['with_goal']}/{a['frames']} frames with a goal, "
+          f"success {100 * a['success_rate']:.0f}%, {a['collision_frames']} with spline h < 0; "
           f"example frame {i}")
     a = asums["all"]
-    print(f"approach ({APPROACH_LEAD_S:.0f} s lead): {a['with_goal']} problems, success "
-          f"{100 * a['success_rate']:.0f}%, median path {a['length_m_median']:.2f} m, "
+    print(f"[{safety.name}] approach ({APPROACH_LEAD_S:g} s lead): {a['with_goal']} problems, "
+          f"success {100 * a['success_rate']:.0f}%, median path {a['length_m_median']:.2f} m, "
           f"{a['collision_frames']} with spline h < 0")
-    print(f"wrote {len(list(args.out.glob('*.pdf')))} PDFs + 2 tables, 2 CSVs, "
+    print(f"wrote {len(list(args.out.glob('*.pdf')))} PDFs + 3 tables, 3 CSVs, "
           f"results.json to {args.out} in {time.perf_counter() - t0:.0f} s")
     return 0
 

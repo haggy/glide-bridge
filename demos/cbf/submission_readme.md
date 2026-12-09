@@ -14,7 +14,9 @@ pip install -r requirements.txt
 python main_results.py
 ```
 
-This takes about 1.5 min on a desktop CPU. It writes to `figures/`:
+This takes about 1.5 min on an 8-core desktop CPU; the planning runs use half the CPU
+threads (`--jobs N` to change, `--jobs 1` for planning times measured without other runs
+in parallel). It writes to `figures/`:
 
 | File | What it shows |
 |---|---|
@@ -23,11 +25,13 @@ This takes about 1.5 min on a desktop CPU. It writes to `figures/`:
 | `fig_pipeline_zoom.pdf` | The same plan, 2.5 m around the robot |
 | `fig_legend.pdf` | Legend for the costmap panels |
 | `fig_seeds_0/1/2.pdf` | The same frame planned with RRT seeds 0, 1 and 2 |
-| `fig_sequence.pdf` | Yaw-rate command (nominal and after the safety filter) and clearance over the hallway recording (the same one as all example figures) |
+| `fig_sequence.pdf` | Yaw rate and speed (nominal and after the safety filter) and clearance over the hallway recording (the same one as all example figures) |
 | `fig_approach_ok.pdf`, `fig_approach_fail.pdf` | Two approach problems from the hallway recording (one solved, one not): the plan from where the robot was 3 s before the seat frame, and the robot's actual track over those 3 s (dashed, star = where it was at the seat frame) |
 | `fig_approach_lead.pdf` | Approach success rate and median path length vs how far back the start is (1-4 s), per scene |
 | `table_metrics.tex`, `metrics.csv` | Per-scene success rate, planning time, path length, clearance and collisions, planning from the robot's current pose |
 | `table_approach.tex`, `approach.csv` | The same for approach problems (start 3 s earlier) |
+| `table_filters.tex`, `filters.csv` | No safety filter vs the CBF, all scenes together, for both kinds of problem, including how often the CBF braked |
+| `fig_cbf_sweep.pdf` | Approach success, spline points below `h = 0`, and braking vs the CBF's look-ahead distance, for three gains, with the no-filter baseline |
 | `results.json` | The numbers quoted in the text and captions |
 
 `python main_results.py --max-frames 20` runs a quick check on 20 frames per scene.
@@ -37,8 +41,10 @@ same on every run. Planning times depend on the machine.
 ## Contents
 
 - `src/planner_cbf/`: the planner.
-  - `glide_model.py`: Glide kinematics. The person sets the speed; the planner sets the yaw rate.
-  - `safety.py`: the clearance barrier `h` and the safety-filter interface.
+  - `glide_model.py`: Glide kinematics. The person pushes; the planner sets the yaw rate
+    and can brake.
+  - `safety.py`: the clearance barrier `h`, the safety filters (none, and the CBF-QP that
+    brakes and steers) and the QP solver.
   - `goals.py`: the goal region near the seats.
   - `rrt.py`: CBF-RRT.
   - `spline.py`: the path spline and how the robot follows it.

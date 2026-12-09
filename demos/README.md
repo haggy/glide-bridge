@@ -676,7 +676,10 @@ small exported frames with numpy, matplotlib and OpenCV only:
 2. `uv run python demos/cbf/main_results.py`: writes vector PDFs at IEEE column/text width
    (`fig_*.pdf`, one per `\subfloat` panel), `table_metrics.tex` / `metrics.csv`
    (plans from the current pose), `table_approach.tex` / `approach.csv` (approach problems,
-   below) and `results.json` (numbers for the text) to `figures/`. It takes about 1.5 min.
+   below), `table_filters.tex` / `filters.csv` (No-Op vs CBF) and `results.json` (numbers
+   for the text) to `figures/`. Figures and per-scene tables use the CBF (`--filter noop`
+   for the baseline); `fig_cbf_sweep` sweeps its look-ahead and gain. Planning runs in
+   parallel (`--jobs`, default half the CPU threads); it takes about 1.5 min.
 
    *Approach problems*: by the time a seat is in the costmap the person is usually within
    about 1 m of it, so plans from the current pose are short (median 0.6 m). An approach

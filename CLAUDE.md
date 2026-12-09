@@ -186,7 +186,9 @@ it (dependencies included). Details: "Paper figures and the code ZIP" in `demos/
 - Safety filters take and return a Twist `(v, omega)`: `NoOpFilter` (`"noop"`, baseline)
   and `LookaheadCBF` (`"cbf"`: CBF-QP on clearance at the robot and `l` m ahead; brakes and
   steers; design in the `safety.py` docstring). New filters register in `safety.FILTERS`.
-  The Glide has brakes, so the filter may lower `v` but never raise it. The costmap is
+  The Glide has brakes, so the filter may lower `v` but never raise it. Paper figures use
+  `cbf` with its defaults (`l` = 0.5 m, `alpha` = 1/s, `kappa` = 0.25, chosen from the
+  sweep in `fig_cbf_sweep`); `noop` is the comparison baseline. The costmap is
   assumed already inflated by the Glide's outer radius (user to verify), so `r_o` = the
   `margin` buffer only.
 

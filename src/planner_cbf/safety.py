@@ -409,15 +409,21 @@ class LookaheadCBF:
 FILTERS: dict[str, type] = {"noop": NoOpFilter, "cbf": LookaheadCBF}
 
 
-def make_filter(name: str) -> SafetyFilter:
+def make_filter(name: str, **params: float) -> SafetyFilter:
     """Filter by name (``"noop"``, ``"cbf"``); new filters register in :data:`FILTERS`.
+
+    Parameters
+    ----------
+    name : str
+    **params : float
+        Passed to the filter's constructor, e.g. ``make_filter("cbf", lookahead_m=1.0)``.
 
     Raises
     ------
     KeyError
         Unknown name.
     """
-    return FILTERS[name]()
+    return FILTERS[name](**params)
 
 
 def clearance_text(h: float) -> str:

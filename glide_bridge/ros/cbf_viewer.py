@@ -12,8 +12,9 @@ and plans to them (:func:`src.planner_cbf.pipeline.plan`). The figure shows:
 - right: the costmap with seat cells, goal region, ``h = 0``, the CBF-RRT tree, the
   chosen branch and the path spline, robot and lookahead point
   (:func:`src.planner_cbf.plot.draw_plan`);
-- bottom left: the tracking yaw rate before and after the safety filter, and the
-  clearance ``h`` at the robot and along the spline, over the last 30 s.
+- bottom left: the tracking yaw rate and the speed (the person's vs after the filter's
+  braking) before/after the safety filter, and the clearance ``h`` at the robot and along
+  the spline, over the last 30 s.
 
 Nothing is published: the yaw rate is what the planner *would* send as ``angular.z``.
 The safety filter is :class:`src.planner_cbf.safety.NoOpFilter` by default; ``--filter cbf``
@@ -270,10 +271,12 @@ def build_figure(worker: CbfWorker, view_m: float | None
     from src.planner_cbf.plot import HistoryPoint, draw_history, draw_plan, summary
 
     fig = plt.figure(figsize=(16, 9.5))
-    gs = fig.add_gridspec(3, 2, width_ratios=[1.0, 1.05], height_ratios=[1.15, 0.6, 0.6])
+    gs = fig.add_gridspec(4, 2, width_ratios=[1.0, 1.05],
+                          height_ratios=[1.15, 0.45, 0.45, 0.45])
     ax_cam = fig.add_subplot(gs[0, 0])
     ax_w = fig.add_subplot(gs[1, 0])
-    ax_h = fig.add_subplot(gs[2, 0], sharex=ax_w)
+    ax_v = fig.add_subplot(gs[2, 0], sharex=ax_w)
+    ax_h = fig.add_subplot(gs[3, 0], sharex=ax_w)
     ax_map = fig.add_subplot(gs[:, 1])
     hist: list[HistoryPoint] = []
     shown: list[float] = [-1.0]
@@ -305,10 +308,10 @@ def build_figure(worker: CbfWorker, view_m: float | None
             ax_map.set_title(summary(p) + f"\nBEV {f.ms['bev']:.0f} ms, plan {f.ms['plan']:.0f} ms",
                              fontsize=9)
             hist.append(HistoryPoint(t_rel, p.omega_nom, p.omega_safe, p.h_robot,
-                                     p.spline_min_h, p.rrt.success))
-        ax_w.cla()
-        ax_h.cla()
-        draw_history(ax_w, ax_h, hist)
+                                     p.spline_min_h, p.rrt.success, p.v_nom, p.v_safe))
+        for a in (ax_w, ax_v, ax_h):
+            a.cla()
+        draw_history(ax_w, ax_h, hist, ax_v=ax_v, v_max=worker.lim.v_max)
         return True
 
     fig.tight_layout()
