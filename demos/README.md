@@ -647,12 +647,14 @@ the **Scene** column, **RGB stream** and **Notes** lines are hand-written and ke
 ## CBF-RRT planner demos (`demos/cbf/`)
 
 The ME 570 planner (`src/planner_cbf/`): CBF-RRT to the affordance goal region (free
-space within `--reach` of the heatmap's hot costmap cells). The person sets the speed and
-the planner sets only the yaw rate. Each tree edge is a rollout of the Glide model with
-the safety filter applied at every step. The branch is smoothed into a cubic B-spline,
-and the yaw rate that tracks it goes through the filter again. The filter is the
-**No-Op placeholder** (`NoOpFilter`) until the speed-independent CBF exists, so for now
-the tree is kept collision-free only by its own `h >= 0` check (plain kinodynamic RRT).
+space within `--reach` of the heatmap's hot costmap cells). The person pushes; the planner
+sets the yaw rate and may brake. Each tree edge is a rollout of the Glide model with the
+safety filter applied to `(v, omega)` at every step. The branch is smoothed into a cubic
+B-spline, and the command that tracks it (at the person's measured speed) goes through
+the filter again. Filters: `noop` (`NoOpFilter`, default: the tree is kept collision-free
+only by its own `h >= 0` check, plain kinodynamic RRT) and `cbf` (`LookaheadCBF`: a
+CBF-QP on the clearance at the robot and 0.5 m ahead that brakes and steers; pass
+`--filter cbf`, e.g. `VIEWER_ARGS="--filter cbf"`).
 
 - `./demos/cbf/stream_cbf.sh [BAG]`: replays a bag (synthetic costmap when
   `data/synthetic/<bag>` exists) into `glide_bridge.ros.cbf_viewer`, a live figure with

@@ -97,6 +97,7 @@ class FrameResult:
     omega_nom: float
     omega_safe: float
     speed: float               # walking speed at the frame, m/s
+    v_safe: float = math.nan   # speed after the filter (braked), m/s
     start: int = -1            # approach problems: frame whose pose was the start
 
 
@@ -107,14 +108,14 @@ def score(i: int, t: float, speed: float, p: Plan) -> FrameResult:
     return FrameResult(i, t, p.has_goal, p.rrt.success, p.ms["rrt"], p.ms["total"],
                        len(p.rrt.tree.states), p.rrt.iterations, p.spline_length,
                        p.spline_min_h, int((p.spline_h < 0).sum()) if ok else 0, end_ok,
-                       p.h_robot, p.omega_nom, p.omega_safe, speed)
+                       p.h_robot, p.omega_nom, p.omega_safe, speed, p.v_safe)
 
 
 def plan_frame(fs: FrameSet, i: int, safety: SafetyFilter, lim: GlideLimits = GlideLimits(),
                params: RRTParams = RRTParams(), reach_m: float = REACH_M) -> Plan:
-    """Plan on frame ``i`` of a :class:`FrameSet`."""
+    """Plan on frame ``i`` of a :class:`FrameSet` (filter input: the measured speed)."""
     return plan(fs.occupancy[i], fs.origin[i], fs.resolution, fs.pose[i], safety, lim, params,
-                reach_m=reach_m)
+                reach_m=reach_m, v_nom=float(fs.speed[i]))
 
 
 def run_sequence(fs: FrameSet, safety: SafetyFilter, lim: GlideLimits = GlideLimits(),
@@ -203,7 +204,7 @@ def plan_approach(fs: FrameSet, a: Approach, safety: SafetyFilter,
                   reach_m: float = REACH_M) -> Plan:
     """Plan an :class:`Approach`: frame ``a.goal``'s costmap from ``a.start``'s pose."""
     return plan(fs.occupancy[a.goal], fs.origin[a.goal], fs.resolution, fs.pose[a.start],
-                safety, lim, params, reach_m=reach_m)
+                safety, lim, params, reach_m=reach_m, v_nom=float(fs.speed[a.start]))
 
 
 def run_approaches(fs: FrameSet, safety: SafetyFilter, lim: GlideLimits = GlideLimits(),

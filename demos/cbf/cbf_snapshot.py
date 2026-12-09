@@ -22,8 +22,8 @@ the tree varies; it prints success rate and timing.
 
 Notes
 -----
-The safety filter is :class:`src.planner_cbf.safety.NoOpFilter` (pass-through) until the
-speed-independent CBF exists; ``--filter`` picks another registered one.
+The safety filter is :class:`src.planner_cbf.safety.NoOpFilter` (pass-through) by default;
+``--filter cbf`` picks :class:`src.planner_cbf.safety.LookaheadCBF`.
 """
 
 from __future__ import annotations

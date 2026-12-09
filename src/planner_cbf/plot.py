@@ -132,6 +132,7 @@ def summary(p: Plan) -> str:
         state = "no path yet"
     return (f"CBF-RRT [{p.filter_name}]: {state}\n"
             f"{len(r.tree.states)} nodes / {r.iterations} it, {p.ms['total']:.0f} ms;  "
+            f"v {p.v_nom:.2f} -> {p.v_safe:.2f} m/s, "
             f"omega {p.omega_nom:+.2f} -> {p.omega_safe:+.2f} rad/s;  "
             f"h(robot) {p.h_robot:+.2f} m")
 

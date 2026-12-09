@@ -1,14 +1,15 @@
 """CBF-RRT planner to affordance-defined goals for the Glide (ME 570 project).
 
-The Glide steers but the person sets the walking speed, so the planner's only input is
-the yaw rate ``omega`` and the speed ``v`` is a bounded disturbance in ``[0, v_max]``.
+The person pushes the Glide; the planner commands the yaw rate ``omega`` and can brake,
+so a safety filter maps a nominal ``(v, omega)`` to a safe one with ``v`` at most the
+person's speed and ``v_max``.
 The pieces, each usable alone and all numpy-only (no ROS, no torch), so they run in both
 the uv env and ``glide_ros``:
 
 - :mod:`.glide_model`: unicycle kinematics with a person-set speed.
-- :mod:`.safety`: the obstacle field (barrier ``h`` = clearance, m) from a costmap and
-  the :class:`~.safety.SafetyFilter` interface; :class:`~.safety.NoOpFilter` is the
-  placeholder until the speed-independent CBF exists.
+- :mod:`.safety`: the obstacle field (barrier ``h`` = clearance, m) from a costmap, the
+  :class:`~.safety.SafetyFilter` interface, :class:`~.safety.NoOpFilter` (baseline) and
+  :class:`~.safety.LookaheadCBF` (the CBF-QP).
 - :mod:`.goals`: the goal region from the affordance heatmap's hot costmap cells.
 - :mod:`.rrt`: CBF-RRT: a tree of forward-simulated, filtered motions.
 - :mod:`.spline`: smoothing the tree's path into a cubic B-spline and tracking it.

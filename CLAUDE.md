@@ -183,8 +183,12 @@ it (dependencies included). Details: "Paper figures and the code ZIP" in `demos/
   `APPROACH_FAIL`) in `main_results.py` once the text refers to a frame.
 - Paper prose is the user's: the course allows LLM help only sparingly. Supply figures,
   numbers (`results.json`) and method details; don't draft paper text unless asked.
-- The safety filter is `NoOpFilter` (pass-through) until the speed-independent CBF exists;
-  new filters register in `safety.FILTERS`.
+- Safety filters take and return a Twist `(v, omega)`: `NoOpFilter` (`"noop"`, baseline)
+  and `LookaheadCBF` (`"cbf"`: CBF-QP on clearance at the robot and `l` m ahead; brakes and
+  steers; design in the `safety.py` docstring). New filters register in `safety.FILTERS`.
+  The Glide has brakes, so the filter may lower `v` but never raise it. The costmap is
+  assumed already inflated by the Glide's outer radius (user to verify), so `r_o` = the
+  `margin` buffer only.
 
 ## ROS conventions
 

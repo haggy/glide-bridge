@@ -33,9 +33,9 @@ Outputs in ``--out`` (default ``figures/`` next to ``data/``):
 Notes
 -----
 Randomness is fixed (RRT seed 0 unless stated), so reruns give the same figures except
-for timings, which depend on the machine. The safety filter is the No-Op placeholder
-(:class:`src.planner_cbf.safety.NoOpFilter`) until the CBF is in place; ``--filter``
-selects another registered filter.
+for timings, which depend on the machine. The figures use the No-Op filter
+(:class:`src.planner_cbf.safety.NoOpFilter`) by default; ``--filter cbf`` uses
+:class:`src.planner_cbf.safety.LookaheadCBF`.
 """
 
 from __future__ import annotations
@@ -359,7 +359,8 @@ def main(argv: list[str] | None = None) -> int:
         per_bag[b] = run_sequence(fs, safety, GlideLimits(), RRTParams())
         print(f"planned {SCENES[b]}: {len(fs)} frames", flush=True)
 
-    i = EXAMPLE_FRAME if EXAMPLE_FRAME is not None else pick_example(sets[EXAMPLE_BAG],
+    pinned = args.max_frames is None          # a quick check has too few frames for the pins
+    i = EXAMPLE_FRAME if EXAMPLE_FRAME is not None and pinned else pick_example(sets[EXAMPLE_BAG],
                                                                     per_bag[EXAMPLE_BAG])
     results: dict[str, object] = {"filter": safety.name,
                                   "limits": asdict(GlideLimits()), "rrt": asdict(RRTParams())}
@@ -381,7 +382,8 @@ def main(argv: list[str] | None = None) -> int:
                            "start_to_goal_frame_m_median": float(np.median(walked))}
     if APPROACH_BAG in sets:
         ok, fail = pick_approaches(sets[APPROACH_BAG], appr[APPROACH_BAG])
-        ok, fail = APPROACH_OK or ok, APPROACH_FAIL or fail
+        if pinned:
+            ok, fail = APPROACH_OK or ok, APPROACH_FAIL or fail
         results["approach"]["ok"] = fig_approach(sets[APPROACH_BAG], ok, "fig_approach_ok",
                                                  args.out, args.filter)
         fail = fail or ok

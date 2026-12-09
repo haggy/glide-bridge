@@ -16,7 +16,8 @@ and plans to them (:func:`src.planner_cbf.pipeline.plan`). The figure shows:
   clearance ``h`` at the robot and along the spline, over the last 30 s.
 
 Nothing is published: the yaw rate is what the planner *would* send as ``angular.z``.
-The safety filter is :class:`src.planner_cbf.safety.NoOpFilter` until the CBF exists.
+The safety filter is :class:`src.planner_cbf.safety.NoOpFilter` by default; ``--filter cbf``
+selects :class:`src.planner_cbf.safety.LookaheadCBF`.
 
 Examples
 --------
@@ -236,7 +237,7 @@ class CbfWorker:
             altered = bev2costmap(bev_heat, occ.copy(), res, pose, origin)
             t2 = time.perf_counter()
             pl = plan(altered, origin, res, pose, self.safety, self.lim, self.params,
-                      reach_m=self.reach_m)
+                      reach_m=self.reach_m, v_nom=speed)
             t3 = time.perf_counter()
             ms.update(bev=1e3 * (t2 - t1), plan=1e3 * (t3 - t2))
             self.latest = Frame(stamp, over, pl, speed, ms)
