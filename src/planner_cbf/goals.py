@@ -16,12 +16,16 @@ from __future__ import annotations
 import numpy as np
 import numpy.typing as npt
 
-from src.model.bev import HEAT_PLACEHOLDER_VAL
 from src.nav.navfn import seat_goals, step_costs
 
 from .safety import ObstacleField
 
 REACH_M: float = 1.0      # m, as navfn_demo.py --reach (the "safe reaching distance")
+# Seat-cell value written by src.model.bev.bev2costmap (its HEAT_PLACEHOLDER_VAL). Copied,
+# not imported: src.model.bev pulls in mcap, and this package must run with numpy,
+# matplotlib and OpenCV only (the paper's code ZIP). demos/cbf/export_frames.py checks
+# that the two agree.
+HEAT_PLACEHOLDER_VAL: int = -100
 
 
 def hot_cells(occupancy: npt.NDArray[np.int8]) -> npt.NDArray[np.bool_]:

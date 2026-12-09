@@ -14,3 +14,7 @@ data/
 
 # Model weights
 *.pt
+
+# ME 570 paper: built code ZIP and generated figures (demos/cbf/make_submission.py, main_results.py)
+dist/
+/figures/

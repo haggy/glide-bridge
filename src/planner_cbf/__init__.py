@@ -13,8 +13,13 @@ the uv env and ``glide_ros``:
 - :mod:`.rrt`: CBF-RRT: a tree of forward-simulated, filtered motions.
 - :mod:`.spline`: smoothing the tree's path into a cubic B-spline and tracking it.
 - :mod:`.pipeline`: one call from (costmap with hot cells, pose) to a :class:`~.pipeline.Plan`.
+- :mod:`.evaluate`: planning over exported frames (from the current pose, and approach
+  problems started a few seconds earlier), and the paper's metrics.
 - :mod:`.plot`: matplotlib drawing of a plan, shared by the demos.
+- :mod:`.paper_style`: figure size/font settings for the IEEE paper template.
 
 Demos: ``demos/cbf/`` (``stream_cbf.sh`` streams a bag; ``cbf_snapshot.py`` plans on
-the dev sample).
+the dev sample; ``main_results.py`` makes every paper figure; ``make_submission.py``
+builds the code ZIP). Only numpy, matplotlib and OpenCV are imported here, so the ZIP
+runs without ROS, torch or the bags.
 """

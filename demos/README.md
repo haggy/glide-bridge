@@ -662,3 +662,33 @@ the tree is kept collision-free only by its own `h >= 0` check (plain kinodynami
 - `uv run python demos/cbf/cbf_snapshot.py [--seeds 6] [--save PNG]`: the same planner and
   drawing on dev sample 1, no ROS.
 
+### Paper figures and the code ZIP
+
+Every figure and table in the ME 570 paper comes from `main_results.py`, which runs from
+small exported frames with numpy, matplotlib and OpenCV only:
+
+1. `uv run python demos/cbf/export_frames.py`: bags -> `data/cbf_frames/<bag>/`. For
+   every 2nd up frame it saves the costmap with seat cells, pose, walking speed and a
+   small heatmap image. It uses the README's best affordance model and the synthetic
+   costmaps; rerun it when either changes.
+2. `uv run python demos/cbf/main_results.py`: writes vector PDFs at IEEE column/text width
+   (`fig_*.pdf`, one per `\subfloat` panel), `table_metrics.tex` / `metrics.csv`
+   (plans from the current pose), `table_approach.tex` / `approach.csv` (approach problems,
+   below) and `results.json` (numbers for the text) to `figures/`. It takes about 1.5 min.
+
+   *Approach problems*: by the time a seat is in the costmap the person is usually within
+   about 1 m of it, so plans from the current pose are short (median 0.6 m). An approach
+   problem plans on that frame's costmap from the pose the robot had 3 s earlier
+   (`evaluate.approach_problems`; the costmap is a 7 m window, so the start must lie inside
+   it). That gives 2-5 m paths (median 3.2 m) with the person's actual track as a
+   reference. `fig_approach_lead` is the lead-time sweep (1-4 s).
+
+   All example figures (pipeline, seeds, sequence, approaches) use one scene, the hallway /
+   atrium / cafe bag `rosbag2_alpha_033_2026-11-25_23-26-22`; the tables cover all four.
+   The example frames are pinned in `main_results.py` (`EXAMPLE_FRAME` = 192, atrium
+   armchairs). Check the camera image before re-picking: the automatic pick chose frame
+   149, where the model marks a staircase as sittable.
+3. `uv run python demos/cbf/make_submission.py`: builds `dist/me570_code.zip`
+   (`main_results.py` + `readme.md` at the root, per the guidelines). It then extracts the
+   ZIP into a fresh venv with only its `requirements.txt` and runs it there.
+
