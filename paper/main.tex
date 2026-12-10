@@ -236,9 +236,14 @@ The costmap marks a cell as blocked when its occupancy is at least 99 (lethal or
 inscribed) or when it is a seat cell. Unknown cells are treated as free, because the
 Glide's costmap leaves most of the space it has not seen as ``unknown''. The costmap is
 already inflated by 0.15\,m, so blocked cells are where the robot's \emph{centre}
-may not go. Let $d(p)$ be the distance from a point $p$ to the nearest blocked cell,
-computed once per costmap with an exact Euclidean distance transform, interpolated
-bilinearly, and differentiated by central differences. The clearance barrier is
+may not go. Let $d(p)$ be the distance from a point $p$ to the nearest non-free cell.
+It is computed once per costmap using OpenCV's distance transform which eliminated 
+the need to search for the nearest obstacle on every RRT step. The position on the 
+costmap grid does not map smoothly to the actual user's path. I use bilinear interpolation to 
+compute a smooth $(x,y)$ value which is a blend of the 4 coordinates around a grid cell.
+Lastly, since the lookahead and constraints both need $\Delta d$ I compute and cache the
+gradients once per costmap update and then use those for each RRT step.
+The clearance barrier is
 \begin{equation}
   h_0(x) = d(p) - r_o, \qquad r_o = 0.05\,\text{m},
   \label{eq:h0}
