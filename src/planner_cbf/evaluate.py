@@ -15,9 +15,17 @@ Two kinds of planning problem:
   reference (:attr:`Approach.walked`). These are the 2-5 m approaches the paper evaluates.
 
 Metrics per frame (:class:`FrameResult`), following the proposal: success (a branch
-reached the goal region), planning time, path length (spline, m), collisions (spline
-points with ``h < 0``), goal validity (the spline ends in a goal cell), plus the clearance
+reached the goal region), planning time, path length (the branch's rollout, m), lowest
+clearance on the path, goal validity (the path ends in a goal cell), plus the clearance
 at the robot and the yaw rate before/after the safety filter.
+
+The proposal's "collisions" (path points with ``h < 0``) can't happen any more, except
+on the way out of a start already inside the buffer: the path is the branch itself, and
+every rollout state passed the ``h`` check. The safety
+metric is instead how often that check had to cut a rollout short
+(:attr:`FrameResult.clearance_stops` of :attr:`FrameResult.rollouts`): each cut is a
+motion that would have entered the buffer. Without a filter the check is all that
+keeps the tree safe; with the CBF it should rarely fire.
 
 Examples
 --------
@@ -90,9 +98,10 @@ class FrameResult:
     nodes: int
     iterations: int
     length_m: float
-    min_h: float               # lowest h on the spline, m (inf without a path)
-    collisions: int            # spline points with h < 0
-    goal_valid: bool           # spline ends in a goal cell
+    min_h: float               # lowest h on the path, m (inf without a path)
+    rollouts: int              # rollouts simulated while growing the tree
+    clearance_stops: int       # rollouts the h check cut short (would enter the buffer)
+    goal_valid: bool           # path ends in a goal cell
     h_robot: float
     omega_nom: float
     omega_safe: float
@@ -103,11 +112,11 @@ class FrameResult:
 
 def score(i: int, t: float, speed: float, p: Plan) -> FrameResult:
     """Metrics of one :class:`~.pipeline.Plan`."""
-    ok = p.rrt.success and len(p.spline) > 0
-    end_ok = ok and in_goal(p.goals, p.field, float(p.spline[-1, 0]), float(p.spline[-1, 1]))
+    ok = p.rrt.success and len(p.path) > 0
+    end_ok = ok and in_goal(p.goals, p.field, float(p.path[-1, 0]), float(p.path[-1, 1]))
     return FrameResult(i, t, p.has_goal, p.rrt.success, p.ms["rrt"], p.ms["total"],
-                       len(p.rrt.tree.states), p.rrt.iterations, p.spline_length,
-                       p.spline_min_h, int((p.spline_h < 0).sum()) if ok else 0, end_ok,
+                       len(p.rrt.tree.states), p.rrt.iterations, p.path_length,
+                       p.path_min_h, p.rrt.rollouts, p.rrt.clearance_stops, end_ok,
                        p.h_robot, p.omega_nom, p.omega_safe, speed, p.v_safe)
 
 
@@ -234,8 +243,8 @@ def summarize(results: list[FrameResult]) -> dict[str, float]:
     dict
         ``frames``, ``with_goal``, ``success_rate`` (of frames with a goal),
         ``rrt_ms_median``, ``total_ms_median``, ``length_m_median``, ``min_h_median``
-        (successful frames), ``collision_frames`` (successful frames whose spline has
-        ``h < 0`` anywhere), ``goal_valid_rate`` (of successful frames),
+        (successful frames), ``clearance_stop_rate`` (rollouts the ``h`` check cut short,
+        of all rollouts on frames with a goal), ``goal_valid_rate`` (of successful frames),
         ``braked_rate`` / ``steered_rate`` (frames with a goal whose tracking command the
         filter slowed / turned differently).
     """
@@ -251,7 +260,8 @@ def summarize(results: list[FrameResult]) -> dict[str, float]:
             "total_ms_median": med([r.total_ms for r in g]),
             "length_m_median": med([r.length_m for r in s]),
             "min_h_median": med([r.min_h for r in s]),
-            "collision_frames": sum(r.collisions > 0 for r in s),
+            "clearance_stop_rate": (sum(r.clearance_stops for r in g)
+                                    / max(1, sum(r.rollouts for r in g)) if g else math.nan),
             "goal_valid_rate": sum(r.goal_valid for r in s) / len(s) if s else math.nan,
             "braked_rate": sum(r.v_safe < r.speed - 1e-3 for r in g) / len(g) if g else math.nan,
             "steered_rate": (sum(abs(r.omega_safe - r.omega_nom) > 1e-3 for r in g) / len(g)

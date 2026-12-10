@@ -10,11 +10,11 @@ and plans to them (:func:`src.planner_cbf.pipeline.plan`). The figure shows:
 
 - top left: up color + predicted sittability heatmap;
 - right: the costmap with seat cells, goal region, ``h = 0``, the CBF-RRT tree, the
-  chosen branch and the path spline, robot and lookahead point
+  chosen branch (the path), robot and lookahead point
   (:func:`src.planner_cbf.plot.draw_plan`);
 - bottom left: the tracking yaw rate and the speed (the person's vs after the filter's
   braking) before/after the safety filter, and the clearance ``h`` at the robot and along
-  the spline, over the last 30 s.
+  the path, over the last 30 s.
 
 Nothing is published: the yaw rate is what the planner *would* send as ``angular.z``.
 The safety filter is :class:`src.planner_cbf.safety.NoOpFilter` by default; ``--filter cbf``
@@ -308,7 +308,7 @@ def build_figure(worker: CbfWorker, view_m: float | None
             ax_map.set_title(summary(p) + f"\nBEV {f.ms['bev']:.0f} ms, plan {f.ms['plan']:.0f} ms",
                              fontsize=9)
             hist.append(HistoryPoint(t_rel, p.omega_nom, p.omega_safe, p.h_robot,
-                                     p.spline_min_h, p.rrt.success, p.v_nom, p.v_safe))
+                                     p.path_min_h, p.rrt.success, p.v_nom, p.v_safe))
         for a in (ax_w, ax_v, ax_h):
             a.cla()
         draw_history(ax_w, ax_h, hist, ax_v=ax_v, v_max=worker.lim.v_max)

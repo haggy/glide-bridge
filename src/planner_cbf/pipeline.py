@@ -1,4 +1,4 @@
-"""One planning step: costmap with seat cells + pose -> tree, path spline, safe command.
+"""One planning step: costmap with seat cells + pose -> tree, path, safe command.
 
 Examples
 --------
@@ -8,13 +8,13 @@ Examples
     from src.planner_cbf.safety import NoOpFilter
     p = plan(altered, origin, res, pose, NoOpFilter())   # altered: bev2costmap output
     p.v_safe, p.omega_safe  # m/s (brakes), rad/s: the Twist the Glide would be sent
-    p.spline, p.spline_h    # (K, 2) path spline, m; clearance along it, m
+    p.path, p.path_h        # (K, 2) path (the tree's branch), m; clearance along it, m
 
 Notes
 -----
 Order: clearance field (:class:`~.safety.ObstacleField`) -> goal region
-(:func:`~.goals.goal_region`) -> CBF-RRT (:func:`~.rrt.plan_rrt`) -> spline of the
-branch (:func:`~.spline.path_spline`) -> lookahead tracking (:func:`~.spline.track`)
+(:func:`~.goals.goal_region`) -> CBF-RRT (:func:`~.rrt.plan_rrt`) -> lookahead
+tracking of the branch's rollout (:func:`~.tracking.track`; no smoothing)
 -> safety filter on that command (with the person's speed as ``v_nom``). Pose and costmap must share a frame (odom; see
 CLAUDE.md on the costmap's ``map`` vs ``odom``).
 """
@@ -31,7 +31,7 @@ from .glide_model import GlideLimits
 from .goals import REACH_M, goal_region, hot_cells
 from .rrt import RRTParams, RRTResult, plan_rrt
 from .safety import ObstacleField, SafetyFilter
-from .spline import length, path_spline, track
+from .tracking import length, track
 
 
 @dataclass
@@ -48,10 +48,10 @@ class Plan:
     pose : np.ndarray
         (3,) robot x, y (m), yaw (rad).
     rrt : RRTResult
-    spline : np.ndarray
-        (K, 2) path spline, m (empty if no path).
-    spline_h : np.ndarray
-        (K,) barrier along the spline, m.
+    path : np.ndarray
+        (K, 2) the path: the chosen branch's rollout states, m (empty if no path).
+    path_h : np.ndarray
+        (K,) barrier along the path, m.
     target : np.ndarray
         (2,) lookahead point, m.
     omega_nom, omega_safe : float
@@ -71,8 +71,8 @@ class Plan:
     goals: npt.NDArray[np.bool_]
     pose: npt.NDArray[np.float64]
     rrt: RRTResult
-    spline: npt.NDArray[np.float64]
-    spline_h: npt.NDArray[np.float64]
+    path: npt.NDArray[np.float64]
+    path_h: npt.NDArray[np.float64]
     target: npt.NDArray[np.float64]
     omega_nom: float
     omega_safe: float
@@ -88,14 +88,14 @@ class Plan:
         return bool(self.goals.any())
 
     @property
-    def spline_length(self) -> float:
-        """Spline length, m."""
-        return length(self.spline)
+    def path_length(self) -> float:
+        """Path length, m."""
+        return length(self.path)
 
     @property
-    def spline_min_h(self) -> float:
-        """Lowest clearance along the spline, m (inf if no spline)."""
-        return float(self.spline_h.min()) if len(self.spline_h) else float("inf")
+    def path_min_h(self) -> float:
+        """Lowest clearance along the path, m (inf if no path)."""
+        return float(self.path_h.min()) if len(self.path_h) else float("inf")
 
 
 def plan(occupancy: npt.NDArray[np.int8], origin: npt.NDArray[np.float64], resolution: float,
@@ -122,7 +122,7 @@ def plan(occupancy: npt.NDArray[np.int8], origin: npt.NDArray[np.float64], resol
     reach_m : float
         Goal radius around seat cells, m.
     lookahead_m : float
-        Tracking lookahead along the spline, m.
+        Tracking lookahead along the path, m.
     v_nom : float, optional
         The person's current speed, m/s, for the tracking command's filter; default
         ``lim.v_plan``. (Tree rollouts always use ``lim.v_plan``.)
@@ -140,13 +140,13 @@ def plan(occupancy: npt.NDArray[np.int8], origin: npt.NDArray[np.float64], resol
     t2 = time.perf_counter()
     res = plan_rrt(pose, goals, fld, safety, lim, params)
     t3 = time.perf_counter()
-    spline = path_spline(res.waypoints)
-    spline_h = fld.h_many(spline) if len(spline) else np.empty(0)
-    w_nom, target = track(spline, pose, lookahead_m, w_max=lim.w_max)
+    path = res.path[:, :2].copy()
+    path_h = fld.h_many(path) if len(path) else np.empty(0)
+    w_nom, target = track(path, pose, lookahead_m, w_max=lim.w_max)
     v_in = lim.v_plan if v_nom is None or not np.isfinite(v_nom) else float(v_nom)
     v_safe, w_safe = safety(pose, v_in, w_nom, fld, lim)
     t4 = time.perf_counter()
     ms = {"field": 1e3 * (t1 - t0), "goals": 1e3 * (t2 - t1), "rrt": 1e3 * (t3 - t2),
           "total": 1e3 * (t4 - t0)}
-    return Plan(occupancy, fld, seats, goals, pose, res, spline, spline_h, target, w_nom,
+    return Plan(occupancy, fld, seats, goals, pose, res, path, path_h, target, w_nom,
                 w_safe, v_in, v_safe, fld.h(pose[0], pose[1]), safety.name, ms)

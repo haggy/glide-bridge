@@ -649,16 +649,16 @@ the **Scene** column, **RGB stream** and **Notes** lines are hand-written and ke
 The ME 570 planner (`src/planner_cbf/`): CBF-RRT to the affordance goal region (free
 space within `--reach` of the heatmap's hot costmap cells). The person pushes; the planner
 sets the yaw rate and may brake. Each tree edge is a rollout of the Glide model with the
-safety filter applied to `(v, omega)` at every step. The branch is smoothed into a cubic
-B-spline, and the command that tracks it (at the person's measured speed) goes through
-the filter again. Filters: `noop` (`NoOpFilter`, default: the tree is kept collision-free
+safety filter applied to `(v, omega)` at every step. The chosen branch's rollout is the
+path (no smoothing: a spline through the nodes cut corners into the buffer), and the
+command that tracks it (at the person's measured speed) goes through the filter again. Filters: `noop` (`NoOpFilter`, default: the tree is kept collision-free
 only by its own `h >= 0` check, plain kinodynamic RRT) and `cbf` (`LookaheadCBF`: a
 CBF-QP on the clearance at the robot and 0.5 m ahead that brakes and steers; pass
 `--filter cbf`, e.g. `VIEWER_ARGS="--filter cbf"`).
 
 - `./demos/cbf/stream_cbf.sh [BAG]`: replays a bag (synthetic costmap when
   `data/synthetic/<bag>` exists) into `glide_bridge.ros.cbf_viewer`, a live figure with
-  camera + heatmap, the costmap with tree/branch/spline/`h = 0`, and the yaw rate
+  camera + heatmap, the costmap with tree/path/`h = 0`, and the yaw rate
   (nominal vs filtered) and clearance over time. Viewer options go in `VIEWER_ARGS`
   (`--view 3`, `--reach 0.6`, `--record out.mp4`, `--headless --duration 60 --save out.png`).
 - `uv run python demos/cbf/cbf_snapshot.py [--seeds 6] [--save PNG]`: the same planner and

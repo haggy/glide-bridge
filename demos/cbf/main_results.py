@@ -17,7 +17,7 @@ Outputs in ``--out`` (default ``figures/`` next to ``data/``):
 
 - ``fig_pipeline_camera.pdf``, ``fig_pipeline_plan.pdf``, ``fig_pipeline_zoom.pdf``:
   one frame end to end: color + heatmap; costmap with seat cells, goal region, ``h = 0``,
-  CBF-RRT tree, branch and path spline; the same zoomed on the robot.
+  CBF-RRT tree and the path (the chosen branch); the same zoomed on the robot.
 - ``fig_legend.pdf``: the legend of the costmap panels (text width).
 - ``fig_seeds_0.pdf`` .. ``fig_seeds_2.pdf``: the same frame planned with three seeds.
 - ``fig_sequence.pdf``: yaw rate and speed (nominal vs filtered) and clearance over a
@@ -27,11 +27,11 @@ Outputs in ``--out`` (default ``figures/`` next to ``data/``):
   not, with the person's actual walk.
 - ``fig_approach_lead.pdf``: approach success rate and path length vs the lead time.
 - ``table_metrics.tex`` (booktabs) and ``metrics.csv``: per-scene success rate, planning
-  time, path length, clearance, collisions, goal validity (plans from the current pose).
+  time, path length, clearance, clearance stops (plans from the current pose).
 - ``table_approach.tex`` and ``approach.csv``: the same for approach problems.
 - ``table_filters.tex`` and ``filters.csv``: No-Op vs CBF, all scenes pooled, for both
-  kinds of problem (success, time, length, clearance, collisions, how often it braked).
-- ``fig_cbf_sweep.pdf``: approach success, spline collisions and braking vs the CBF's
+  kinds of problem (success, time, length, clearance, clearance stops, braking).
+- ``fig_cbf_sweep.pdf``: approach success, clearance stops and braking vs the CBF's
   look-ahead ``l`` for three gains ``alpha``, with the No-Op baseline.
 - ``results.json``: every number quoted in captions/text (chosen frame, seeds, totals).
 
@@ -89,7 +89,7 @@ from src.planner_cbf.evaluate import (APPROACH_LEAD_S, Approach, FrameResult,  #
                                       run_sequence, summarize)
 from src.planner_cbf.glide_model import GlideLimits  # noqa: E402
 from src.planner_cbf.plot import (BRANCH_COLOR, GOAL_RGB, ROBOT_COLOR, SEAT_RGB,  # noqa: E402
-                                  SPLINE_COLOR, TREE_COLOR, UNSAFE_COLOR, WALKED_COLOR,
+                                  TREE_COLOR, UNSAFE_COLOR, WALKED_COLOR,
                                   HistoryPoint, draw_history, draw_plan, draw_walked)
 from src.planner_cbf.rrt import RRTParams  # noqa: E402
 from src.planner_cbf.safety import FILTERS, make_filter  # noqa: E402
@@ -167,7 +167,7 @@ def run_jobs(jobs: list[Job], n_proc: int) -> list[list[FrameResult]]:
 def pick_example(fs: FrameSet, results: list[FrameResult]) -> int:
     """Frame for the pipeline figure: a typical, well-mapped successful plan.
 
-    Among successful frames with no spline collision and a path of
+    Among successful frames whose path stays outside the buffer and has a length in
     :data:`EXAMPLE_LENGTH_M`, the one whose costmap has the most known (not -1) cells;
     the first frame if none qualifies.
 
@@ -179,7 +179,7 @@ def pick_example(fs: FrameSet, results: list[FrameResult]) -> int:
     wander (the longest paths are loops through unknown space).
     """
     lo, hi = EXAMPLE_LENGTH_M
-    ok = [r for r in results if r.success and r.collisions == 0 and lo <= r.length_m <= hi]
+    ok = [r for r in results if r.success and r.min_h >= 0 and lo <= r.length_m <= hi]
     if not ok:
         return 0
     return max(ok, key=lambda r: int((fs.occupancy[r.index] != -1).sum())).index
@@ -203,8 +203,8 @@ def fig_pipeline(fs: FrameSet, i: int, out: Path, safety_name: str) -> dict[str,
         plt.close(fig)
     return {"bag": fs.name, "frame": i, "t_s": round(float(fs.t[i]), 2),
             "speed_mps": round(float(fs.speed[i]), 2), "nodes": len(p.rrt.tree.states),
-            "iterations": p.rrt.iterations, "path_m": round(p.spline_length, 2),
-            "min_h_m": round(p.spline_min_h, 3), "seat_cells": int(p.seats.sum()),
+            "iterations": p.rrt.iterations, "path_m": round(p.path_length, 2),
+            "min_h_m": round(p.path_min_h, 3), "seat_cells": int(p.seats.sum()),
             "goal_cells": int(p.goals.sum())}
 
 
@@ -217,8 +217,7 @@ def fig_legend(out: Path) -> None:
         Patch(color=(0.86, 0.86, 0.86), label="unknown"),
         Line2D([], [], color=UNSAFE_COLOR, ls="--", lw=1, label="$h=0$"),
         Line2D([], [], color=TREE_COLOR, lw=0.8, label="tree"),
-        Line2D([], [], color=BRANCH_COLOR, lw=1, marker="o", ms=2.5, label="branch"),
-        Line2D([], [], color=SPLINE_COLOR, lw=1.5, label="path spline"),
+        Line2D([], [], color=BRANCH_COLOR, lw=1, marker="o", ms=2.5, label="path (branch)"),
         Line2D([], [], color=ROBOT_COLOR, marker="o", mfc="none", ls="", ms=5, label="robot"),
         Line2D([], [], color=WALKED_COLOR, ls=(0, (3, 2)), lw=1, marker="*", ms=5,
                label="walked"),
@@ -240,8 +239,8 @@ def fig_seeds(fs: FrameSet, i: int, out: Path, safety_name: str) -> list[dict[st
         paper_style.save(fig, out / f"fig_seeds_{s}")
         plt.close(fig)
         rows.append({"seed": s, "success": p.rrt.success, "nodes": len(p.rrt.tree.states),
-                     "iterations": p.rrt.iterations, "path_m": round(p.spline_length, 2),
-                     "min_h_m": round(p.spline_min_h, 3)})
+                     "iterations": p.rrt.iterations, "path_m": round(p.path_length, 2),
+                     "min_h_m": round(p.path_min_h, 3)})
     return rows
 
 
@@ -272,7 +271,7 @@ def pick_approaches(fs: FrameSet, results: list[FrameResult]) -> tuple[tuple[int
                                                                         tuple[int, int] | None]:
     """(start, goal) frames of the solved and the failed approach panels.
 
-    Solved: no spline collision, spline length in :data:`APPROACH_LENGTH_M`; failed: any
+    Solved: path outside the buffer, length in :data:`APPROACH_LENGTH_M`; failed: any
     failure. In both, the goal frame's costmap with the most known cells wins (clearest
     picture). ``None`` for the failure if every problem was solved.
     """
@@ -280,7 +279,7 @@ def pick_approaches(fs: FrameSet, results: list[FrameResult]) -> tuple[tuple[int
         return int((fs.occupancy[r.index] != -1).sum())
 
     lo, hi = APPROACH_LENGTH_M
-    ok = [r for r in results if r.success and r.collisions == 0 and lo <= r.length_m <= hi]
+    ok = [r for r in results if r.success and r.min_h >= 0 and lo <= r.length_m <= hi]
     ok = ok or [r for r in results if r.success] or results
     fail = [r for r in results if not r.success]
     a = max(ok, key=known)
@@ -311,8 +310,8 @@ def fig_approach(fs: FrameSet, pair: tuple[int, int], stem: str, out: Path,
     return {"bag": fs.name, "start_frame": a.start, "goal_frame": a.goal,
             "lead_s": round(a.lead_s, 2), "walked_m": round(a.walked_m, 2),
             "success": p.rrt.success, "nodes": len(p.rrt.tree.states),
-            "iterations": p.rrt.iterations, "path_m": round(p.spline_length, 2),
-            "min_h_m": round(p.spline_min_h, 3), "rrt_ms": round(p.ms["rrt"], 1)}
+            "iterations": p.rrt.iterations, "path_m": round(p.path_length, 2),
+            "min_h_m": round(p.path_min_h, 3), "rrt_ms": round(p.ms["rrt"], 1)}
 
 
 def fig_approach_lead(sweep: dict[str, dict[float, dict[str, float]]], out: Path) -> None:
@@ -352,7 +351,7 @@ def table_filters(rows: dict[tuple[str, str], list[FrameResult]], out: Path
             wr.writerow([name, *[sm[k] for k in keys]])
     label = {"noop": "No-Op", "cbf": "CBF"}
     lines = [r"\begin{tabular}{llrrrrrr}", r"\toprule",
-             r"Problems & Filter & Success & RRT (ms) & Length (m) & min $h$ (m) & Coll. "
+             r"Problems & Filter & Success & RRT (ms) & Length (m) & min $h$ (m) & Cut "
              r"& Braked \\", r"\midrule"]
     prev = None
     for (k, f), r in rows.items():
@@ -362,7 +361,8 @@ def table_filters(rows: dict[tuple[str, str], list[FrameResult]], out: Path
         lines.append(f"{k if k != prev else ''} & {label.get(f, f)} & "
                      f"{_fmt(100 * sm['success_rate'], 0)}\\% & {_fmt(sm['rrt_ms_median'], 1)} & "
                      f"{_fmt(sm['length_m_median'], 2)} & {_fmt(sm['min_h_median'], 2)} & "
-                     f"{sm['collision_frames']} & {_fmt(100 * sm['braked_rate'], 0)}\\% \\\\")
+                     f"{_fmt(100 * sm['clearance_stop_rate'], 1)}\\% & "
+                     f"{_fmt(100 * sm['braked_rate'], 0)}\\% \\\\")
         prev = k
     lines += [r"\bottomrule", r"\end{tabular}"]
     (out / "table_filters.tex").write_text("\n".join(lines) + "\n")
@@ -371,10 +371,10 @@ def table_filters(rows: dict[tuple[str, str], list[FrameResult]], out: Path
 
 def fig_cbf_sweep(sweep: dict[tuple[float, float], dict[str, float]],
                   base: dict[str, float], out: Path) -> None:
-    """Approach success, spline collisions and braking vs ``l``, one line per ``alpha``."""
+    """Approach success, clearance stops and braking vs ``l``, one line per ``alpha``."""
     fig, axs = plt.subplots(3, 1, figsize=(paper_style.COLUMN_IN, 3.2), sharex=True)
     panels = (("success_rate", 100.0, "success (%)"),
-              ("collision_frames", 1.0, "spline $h<0$"),
+              ("clearance_stop_rate", 100.0, "cut (%)"),
               ("braked_rate", 100.0, "braked (%)"))
     for ax, (key, scale, ylabel) in zip(axs, panels):
         for al, c in zip(SWEEP_ALPHA, ALPHA_COLORS):
@@ -406,9 +406,9 @@ def table_metrics(per_bag: dict[str, list[FrameResult]], out: Path, tex: str = "
                   ) -> dict[str, dict[str, float]]:
     """``<tex>.tex`` (booktabs) and ``<csv_name>.csv``; returns the summaries.
 
-    Columns: ``count`` (frames, or approach problems), with a goal, success rate, median RRT time, median spline
-    length, median lowest clearance on the spline, and solved problems whose spline has
-    ``h < 0`` somewhere.
+    Columns: ``count`` (frames, or approach problems), with a goal, success rate, median
+    RRT time, median path length, median lowest clearance on the path, and the share of
+    tree rollouts the ``h`` check cut short (``clearance_stop_rate``).
     """
     sums = {b: summarize(r) for b, r in per_bag.items()}
     allr = [x for r in per_bag.values() for x in r]
@@ -420,7 +420,7 @@ def table_metrics(per_bag: dict[str, list[FrameResult]], out: Path, tex: str = "
         for b, s in sums.items():
             wr.writerow([SCENES.get(b, b), *[s[k] for k in keys]])
     lines = [r"\begin{tabular}{lrrrrrrr}", r"\toprule",
-             f"Scene & {count} & Goal & Success" r" & RRT (ms) & Length (m) & min $h$ (m) & Coll. \\",
+             f"Scene & {count} & Goal & Success" r" & RRT (ms) & Length (m) & min $h$ (m) & Cut \\",
              r"\midrule"]
     for b, s in sums.items():
         if b == "all":
@@ -428,7 +428,7 @@ def table_metrics(per_bag: dict[str, list[FrameResult]], out: Path, tex: str = "
         lines.append(f"{SCENES.get(b, 'All')} & {s['frames']} & {s['with_goal']} & "
                      f"{_fmt(100 * s['success_rate'], 0)}\\% & {_fmt(s['rrt_ms_median'], 1)} & "
                      f"{_fmt(s['length_m_median'], 2)} & {_fmt(s['min_h_median'], 2)} & "
-                     f"{s['collision_frames']} \\\\")
+                     f"{_fmt(100 * s['clearance_stop_rate'], 1)}\\% \\\\")
     lines += [r"\bottomrule", r"\end{tabular}"]
     (out / f"{tex}.tex").write_text("\n".join(lines) + "\n")
     return sums
@@ -542,12 +542,13 @@ def main(argv: list[str] | None = None) -> int:
     (args.out / "results.json").write_text(json.dumps(results, indent=2, default=float) + "\n")
     a = sums["all"]
     print(f"[{safety.name}] all scenes: {a['with_goal']}/{a['frames']} frames with a goal, "
-          f"success {100 * a['success_rate']:.0f}%, {a['collision_frames']} with spline h < 0; "
+          f"success {100 * a['success_rate']:.0f}%, "
+          f"{100 * a['clearance_stop_rate']:.1f}% of rollouts cut by the h check; "
           f"example frame {i}")
     a = asums["all"]
     print(f"[{safety.name}] approach ({APPROACH_LEAD_S:g} s lead): {a['with_goal']} problems, "
           f"success {100 * a['success_rate']:.0f}%, median path {a['length_m_median']:.2f} m, "
-          f"{a['collision_frames']} with spline h < 0")
+          f"{100 * a['clearance_stop_rate']:.1f}% of rollouts cut by the h check")
     print(f"wrote {len(list(args.out.glob('*.pdf')))} PDFs + 3 tables, 3 CSVs, "
           f"results.json to {args.out} in {time.perf_counter() - t0:.0f} s")
     return 0

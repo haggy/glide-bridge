@@ -12,7 +12,7 @@ the uv env and ``glide_ros``:
   :class:`~.safety.LookaheadCBF` (the CBF-QP).
 - :mod:`.goals`: the goal region from the affordance heatmap's hot costmap cells.
 - :mod:`.rrt`: CBF-RRT: a tree of forward-simulated, filtered motions.
-- :mod:`.spline`: smoothing the tree's path into a cubic B-spline and tracking it.
+- :mod:`.tracking`: following the tree's branch (lookahead pursuit; no smoothing).
 - :mod:`.pipeline`: one call from (costmap with hot cells, pose) to a :class:`~.pipeline.Plan`.
 - :mod:`.evaluate`: planning over exported frames (from the current pose, and approach
   problems started a few seconds earlier), and the paper's metrics.

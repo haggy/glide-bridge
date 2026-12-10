@@ -21,6 +21,12 @@ Notes
   LQR-CBF-RRT* would rewire), or ``max_iter`` / ``time_budget_s``.
 - If the robot starts with ``h < 0`` (inside the inflated band), edges may not go
   below the start's ``h``, so the tree can still leave it.
+- The branch's dense rollout states (:attr:`RRTResult.path`) are the path the robot
+  follows; there is no smoothing step, so the path keeps the tree's clearance.
+- :attr:`RRTResult.clearance_stops` counts the rollouts that the ``h`` check cut short
+  (out of :attr:`RRTResult.rollouts`): with no filter, every near-collision the check
+  prevented; with the CBF, the cases where the filter alone did not keep ``h`` up
+  (sample-and-hold, or a start inside the band).
 """
 
 from __future__ import annotations
@@ -123,6 +129,10 @@ class RRTResult:
         (K-1,) filtered speeds along ``path``, m/s.
     iterations : int
     elapsed_s : float
+    rollouts : int
+        Rollouts simulated (one per iteration that reached :func:`_rollout`).
+    clearance_stops : int
+        Rollouts cut short because the next state had ``h`` below the floor.
     """
 
     tree: Tree
@@ -134,6 +144,8 @@ class RRTResult:
     path_v: npt.NDArray[np.float64]
     iterations: int
     elapsed_s: float
+    rollouts: int = 0
+    clearance_stops: int = 0
 
     @property
     def success(self) -> bool:
@@ -145,25 +157,30 @@ def _rollout(s0: npt.NDArray[np.float64], target: npt.NDArray[np.float64],
              fld: ObstacleField, safety: SafetyFilter, lim: GlideLimits, p: RRTParams,
              h_floor: float
              ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64],
-                        npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+                        npt.NDArray[np.float64], npt.NDArray[np.float64], bool]:
     """Filtered closed-loop rollout towards ``target``.
 
-    Returns (states, omegas, omegas_nom, speeds). Stops at ``edge_s``, within
-    ``reach_tol`` of the target, on leaving the map, when the filter brakes below
-    ``min_speed``, or before the first state with ``h < h_floor`` (not kept).
+    Returns (states, omegas, omegas_nom, speeds, clearance_stop). Stops at ``edge_s``,
+    within ``reach_tol`` of the target, on leaving the map, when the filter brakes below
+    ``min_speed``, or before the first state with ``h < h_floor`` (not kept;
+    ``clearance_stop`` is then True).
     """
     states: list[npt.NDArray[np.float64]] = [s0]
     om: list[float] = []
     om_nom: list[float] = []
     vs: list[float] = []
     s = s0
+    cut = False
     for _ in range(int(round(p.edge_s / p.dt))):
         w_nom = heading_control(s, target, p.k_heading, lim.w_max)
         v, w = safety(s, lim.v_plan, w_nom, fld, lim)
         if v < p.min_speed:
             break
         nxt = step(s, v, w, p.dt)
-        if not fld.inside(nxt[0], nxt[1]) or fld.h(nxt[0], nxt[1]) < h_floor:
+        if not fld.inside(nxt[0], nxt[1]):
+            break
+        if fld.h(nxt[0], nxt[1]) < h_floor:
+            cut = True
             break
         states.append(nxt)
         om.append(w)
@@ -172,7 +189,7 @@ def _rollout(s0: npt.NDArray[np.float64], target: npt.NDArray[np.float64],
         s = nxt
         if math.hypot(target[0] - s[0], target[1] - s[1]) < p.reach_tol:
             break
-    return np.array(states), np.array(om), np.array(om_nom), np.array(vs)
+    return np.array(states), np.array(om), np.array(om_nom), np.array(vs), cut
 
 
 def plan_rrt(start: npt.NDArray[np.float64], goals: npt.NDArray[np.bool_], fld: ObstacleField,
@@ -210,6 +227,8 @@ def plan_rrt(start: npt.NDArray[np.float64], goals: npt.NDArray[np.bool_], fld: 
     th: npt.NDArray[np.float64] = np.empty(params.max_iter + 1)
     xy[0], th[0] = start[:2], start[2]
     it = 0
+    rollouts = 0
+    stops = 0
     while goal_node < 0 and len(goal_xy) and it < params.max_iter:
         if time.perf_counter() - t0 > params.time_budget_s:
             break
@@ -223,7 +242,10 @@ def plan_rrt(start: npt.NDArray[np.float64], goals: npt.NDArray[np.bool_], fld: 
         turn = np.abs(np.arctan2(np.sin(np.arctan2(d[:, 1], d[:, 0]) - th[:n]),
                                  np.cos(np.arctan2(d[:, 1], d[:, 0]) - th[:n])))
         near = int(np.argmin(np.hypot(d[:, 0], d[:, 1]) + params.heading_weight * turn))
-        edge, om, om_nom, vs = _rollout(tree.states[near], target, fld, safety, lim, params, h_floor)
+        edge, om, om_nom, vs, cut = _rollout(tree.states[near], target, fld, safety, lim,
+                                             params, h_floor)
+        rollouts += 1
+        stops += cut
         if len(edge) < 2:
             continue
         if np.hypot(*np.diff(edge[:, :2], axis=0).T).sum() < params.min_edge_m:
@@ -252,4 +274,4 @@ def plan_rrt(start: npt.NDArray[np.float64], goals: npt.NDArray[np.bool_], fld: 
     if len(th_wrapped):
         th_wrapped[:, 2] = [wrap(a) for a in th_wrapped[:, 2]]
     return RRTResult(tree, goal_node, th_wrapped, wps, w_path, w_nom, v_path, it,
-                     time.perf_counter() - t0)
+                     time.perf_counter() - t0, rollouts, stops)

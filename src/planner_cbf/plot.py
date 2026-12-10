@@ -5,8 +5,8 @@ The costmap panel (:func:`draw_plan`) shows, in odom metres with +y up:
 - the costmap: free white, cost in grays, blocked near-black, unknown light gray;
 - seat cells (cyan) and the goal region (green);
 - the barrier's zero level ``h = 0`` (red dashed): the robot centre must stay outside;
-- the CBF-RRT tree (thin gray), the chosen branch's rollout (orange), and the path
-  spline (blue, red where ``h < 0``: the spline cut a corner the tree didn't);
+- the CBF-RRT tree (thin gray) and the path: the chosen branch's rollout (orange, with
+  its nodes; red where ``h < 0``, only possible leaving a start inside the buffer);
 - the robot (red circle + heading) and the tracking lookahead point (blue dot).
 
 :func:`draw_history` plots the command before/after the safety filter and the
@@ -32,7 +32,7 @@ SEAT_RGB: tuple[float, float, float] = (0.0, 0.85, 0.95)
 GOAL_RGB: tuple[float, float, float] = (0.30, 0.75, 0.35)
 TREE_COLOR: str = "0.55"
 BRANCH_COLOR: str = "#e8871e"
-SPLINE_COLOR: str = "#2f6fd6"
+FILTERED_COLOR: str = "#2f6fd6"   # filtered command; lookahead point
 UNSAFE_COLOR: str = "#d62728"
 ROBOT_COLOR: str = "#d62728"
 WALKED_COLOR: str = "#8e44ad"    # the person's actual walk (approach problems)
@@ -93,16 +93,14 @@ def draw_plan(ax: matplotlib.axes.Axes, p: Plan, title: str | None = None,
     segs = [e[:, :2] for e in tree.edges if len(e) > 1]
     if segs:
         ax.add_collection(LineCollection(segs, colors=TREE_COLOR, linewidths=0.7 * lw))
-    if len(p.rrt.path):
-        ax.plot(p.rrt.path[:, 0], p.rrt.path[:, 1], color=BRANCH_COLOR, lw=1.5 * lw)
-        ax.plot(p.rrt.waypoints[:, 0], p.rrt.waypoints[:, 1], "o", color=BRANCH_COLOR, ms=3 * lw)
-    if len(p.spline) > 1:
-        pts = p.spline.reshape(-1, 1, 2)
+    if len(p.path) > 1:
+        pts = p.path.reshape(-1, 1, 2)
         sp = np.concatenate([pts[:-1], pts[1:]], axis=1)
-        bad = (p.spline_h[:-1] < 0) | (p.spline_h[1:] < 0)
-        ax.add_collection(LineCollection(sp, colors=[UNSAFE_COLOR if b else SPLINE_COLOR
-                                                     for b in bad], linewidths=2.5 * lw))
-        ax.plot(*p.target, "o", color=SPLINE_COLOR, ms=8 * lw, mec="white", mew=1.5 * lw)
+        bad = (p.path_h[:-1] < 0) | (p.path_h[1:] < 0)
+        ax.add_collection(LineCollection(sp, colors=[UNSAFE_COLOR if b else BRANCH_COLOR
+                                                     for b in bad], linewidths=2.0 * lw))
+        ax.plot(p.rrt.waypoints[:, 0], p.rrt.waypoints[:, 1], "o", color=BRANCH_COLOR, ms=3 * lw)
+        ax.plot(*p.target, "o", color=FILTERED_COLOR, ms=8 * lw, mec="white", mew=1.5 * lw)
     x, y, yaw = (float(v) for v in p.pose)
     ax.add_patch(matplotlib.patches.Circle((x, y), ROBOT_RADIUS_M, fill=False,
                                            color=ROBOT_COLOR, lw=2 * lw))
@@ -127,7 +125,7 @@ def summary(p: Plan) -> str:
     if not p.has_goal:
         state = "no seat in the costmap"
     elif r.success:
-        state = (f"path {p.spline_length:.1f} m, min h on spline {p.spline_min_h:+.2f} m")
+        state = (f"path {p.path_length:.1f} m, min h on path {p.path_min_h:+.2f} m")
     else:
         state = "no path yet"
     return (f"CBF-RRT [{p.filter_name}]: {state}\n"
@@ -145,7 +143,7 @@ class HistoryPoint:
     omega_nom: float
     omega_safe: float
     h_robot: float
-    spline_min_h: float
+    path_min_h: float
     success: bool
     v_nom: float = math.nan      # person's speed, m/s
     v_safe: float = math.nan     # after the filter (braked), m/s
@@ -191,7 +189,7 @@ def draw_history(ax_w: matplotlib.axes.Axes, ax_h: matplotlib.axes.Axes,
         xlim = (-window_s, 0.5)
         xlabel = "time relative to newest plan (s)"
     ax_w.plot(t, [q.omega_nom for q in pts], color="0.5", lw=2 * lw, label="nominal (tracking)")
-    ax_w.plot(t, [q.omega_safe for q in pts], color=SPLINE_COLOR, lw=2 * lw, ls="--",
+    ax_w.plot(t, [q.omega_safe for q in pts], color=FILTERED_COLOR, lw=2 * lw, ls="--",
               label="after safety filter")
     ax_w.axhline(0, color="0.8", lw=0.8 * lw)
     ax_w.set_ylabel(r"$\omega$ (rad/s)")
@@ -204,7 +202,7 @@ def draw_history(ax_w: matplotlib.axes.Axes, ax_h: matplotlib.axes.Axes,
                        f"(path found in {sum(ok)}/{len(ok)} plans)", fontsize=9)
     if ax_v is not None:
         ax_v.plot(t, [q.v_nom for q in pts], color="0.5", lw=2 * lw, label="person")
-        ax_v.plot(t, [q.v_safe for q in pts], color=SPLINE_COLOR, lw=2 * lw, ls="--",
+        ax_v.plot(t, [q.v_safe for q in pts], color=FILTERED_COLOR, lw=2 * lw, ls="--",
                   label="after safety filter")
         if v_max is not None:
             ax_v.axhline(v_max, color=UNSAFE_COLOR, lw=1 * lw, ls="--")
@@ -212,8 +210,8 @@ def draw_history(ax_w: matplotlib.axes.Axes, ax_h: matplotlib.axes.Axes,
         ax_v.set_ylim(bottom=0)
         ax_v.legend(loc="lower left", ncol=2, frameon=False)   # speeds sit near the top
     ax_h.plot(t, [q.h_robot for q in pts], color=ROBOT_COLOR, lw=2 * lw, label="$h$ at robot")
-    sm = [q.spline_min_h if math.isfinite(q.spline_min_h) else np.nan for q in pts]
-    ax_h.plot(t, sm, color=SPLINE_COLOR, lw=2 * lw, label="min $h$ on spline")
+    sm = [q.path_min_h if math.isfinite(q.path_min_h) else np.nan for q in pts]
+    ax_h.plot(t, sm, color=FILTERED_COLOR, lw=2 * lw, label="min $h$ on path")
     ax_h.axhline(0, color=UNSAFE_COLOR, lw=1 * lw, ls="--")
     ax_h.set_ylabel("$h$ (m)")
     ax_h.set_xlabel(xlabel)

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""CBF-RRT on one dev sample: heatmap -> seat cells -> goal region -> tree -> path spline.
+"""CBF-RRT on one dev sample: heatmap -> seat cells -> goal region -> tree -> path.
 
 The offline check of :mod:`src.planner_cbf` (no ROS, no bag streaming): the same planner
 and drawing as ``demos/cbf/stream_cbf.sh``, on ``data/nav/dev_samples/<n>``. Panels:
 
 1. The up camera frame with the predicted heatmap.
 2. The costmap with seat cells (cyan), goal region (green), ``h = 0`` (red dashed), the
-   CBF-RRT tree (gray), the chosen branch (orange) and the path spline (blue; red where
-   it dips below ``h = 0``), the robot (red) and the tracking lookahead point.
+   CBF-RRT tree (gray), the path (the chosen branch, orange; red where it is below
+   ``h = 0``), the robot (red) and the tracking lookahead point.
 3. The same, zoomed on the robot.
 
 Run (uv env, from the repo root)::

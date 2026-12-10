@@ -66,8 +66,9 @@ I evaluate the planner on real recordings from the Glide in four indoor scenes,
 with goals from a trained affordance model. On 392 approach problems, each
 started from where the Glide was three seconds earlier, the safety filter raises
 planning success
-from 91\% to 98\% and reduces smoothed paths that enter the obstacle buffer from
-10 to 3, while braking on 13\% of the commands.
+from 91\% to 98\%, while braking on 14\% of the commands. Without the filter, 85\%
+of the planner's simulated motions would enter the obstacle buffer and must be cut
+short; with it, none do.
 \end{abstract}
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -183,7 +184,7 @@ forward simulation with every control passed through the CBF-QP.}
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{PROPOSED METHOD}\label{sec:method}
 % First pass (2026-12-09), taken from src/planner_cbf/ (safety.py, rrt.py, goals.py,
-% spline.py, pipeline.py) and src/model/bev.py. Every number here is a code default;
+% tracking.py, pipeline.py) and src/model/bev.py. Every number here is a code default;
 % the paper's runs use them unchanged (results.json: rrt, limits, cbf).
 
 Fig.~\ref{fig:pipeline} shows one planning step on a frame from the hallway
@@ -191,8 +192,8 @@ recording. The affordance model turns the forward camera's color image into a
 sittability heatmap (Fig.~\ref{fig:pipeline-camera}). With the depth image, the
 heatmap is projected onto the floor and written into the Glide's local costmap as
 seat cells. From this costmap I compute a clearance field and a goal region, grow a
-CBF-RRT tree from the robot's pose until a branch reaches the goal region, smooth
-the branch into a spline, and compute the yaw rate that follows it
+CBF-RRT tree from the robot's pose until a branch reaches the goal region, and
+compute the yaw rate that follows that branch
 (Fig.~\ref{fig:pipeline-plan}). The same safety filter is used twice: on every step
 of every motion in the tree, and on the command the Glide receives.
 
@@ -207,7 +208,7 @@ of every motion in the tree, and on the command the Glide receives.
   \texttt{results.json}: \texttt{example}).
   \protect\subref{fig:pipeline-camera} color image with affordance heatmap;
   \protect\subref{fig:pipeline-plan} costmap with seat cells, goal region, $h=0$,
-  tree, branch and spline; \protect\subref{fig:pipeline-zoom} zoom on the robot.}}\label{fig:pipeline}
+  tree and path (the chosen branch); \protect\subref{fig:pipeline-zoom} zoom on the robot.}}\label{fig:pipeline}
 \end{figure*}
 
 \subsection{Goal region from the affordance map}\label{sec:goal}
@@ -322,7 +323,9 @@ or after a budget of 0.25\,s.
 
 With the CBF filter, the rollout's check on $h_0$ is a backstop for the
 sample-and-hold approximation. With no filter, it is the only thing that keeps the tree collision-free, which makes that baseline a standard
-kinodynamic RRT\@. CBF-RRT stops at the first solution and is not asymptotically
+kinodynamic RRT\@. I count how often this check cuts a rollout short: it measures how
+much of the tree's safety comes from the filter itself rather than from the check
+(Section~\ref{sec:experiments}). CBF-RRT stops at the first solution and is not asymptotically
 optimal; rewiring as in LQR-CBF-RRT*~\cite{yang2023lqrcbfrrt} is left for future
 work.
 
@@ -346,13 +349,13 @@ work.
   \caption{CBF-RRT to an affordance-defined goal region}\label{algo:cbfrrt}
 \end{algorithm}
 
-\subsection{Path smoothing and tracking}\label{sec:spline}
-The branch is a sequence of short arcs with corners between them. I smooth it with
-a clamped uniform cubic B-spline whose control points are the branch's nodes, so it
-starts at the robot and ends at the goal node, and resample it every 5\,cm. The
-spline cuts corners, so it is not guaranteed to be collision-free even when the
-tree is; I therefore evaluate $h_0$ along it and report how often it enters the
-buffer (Section~\ref{sec:experiments}). To follow the spline, the robot aims at the
+\subsection{Path tracking}\label{sec:tracking}
+The path is the chosen branch itself: the states of its rollouts, one every
+$\Delta t$, about 5\,cm apart at the planning speed. I do not try to smooth it. Every one
+of these states was simulated with the filter and passed the clearance check, so
+the path keeps the tree's clearance, and its curvature never exceeds what the
+filtered model can follow. A spline through the branch's nodes would be smoother
+but would cut corners into the buffer. To follow the path, the robot aims at the
 point $0.8$\,m further along it than the closest point, with a proportional yaw rate
 limited to $\omega_{\max}$. This command, with the person's current speed as
 $v_{\text{nom}}$, goes through the filter~\eqref{eq:qp} once more before it is sent
@@ -366,8 +369,9 @@ to the Glide.
 perception run once offline; costmaps rebuilt from depth (7\,m window, 0.05\,m
 cells); walking speed from pose differences (odom twist is wrong). Two kinds of
 problem: from the current pose, and approach problems started 3\,s before the
-seat frame. Metrics: success, planning time, path length, min $h$, spline
-collisions ($h<0$), braking rate. Timings measured with parallel runs. Baseline:
+seat frame. Metrics: success, planning time, path length, min $h$ on the path,
+share of rollouts cut by the clearance check (replaces the proposal's collision
+count: the path is the branch, so it cannot enter the buffer), braking rate. Timings measured with parallel runs. Baseline:
 No-Op filter. Note the proposal's nearest-chair and RRT* baselines if not run.}
 
 \begin{table*}[t]
@@ -417,8 +421,8 @@ lead time. Table~\ref{table:approach} per scene.}
 
 \subsection{CBF versus no filter}
 \TODO{Table~\ref{table:filters} (\texttt{results.json}: \texttt{filters}).
-Dense CBF trajectories never left the safe set; remaining dips come from spline
-smoothing. Braking: 28\% / 13\%, not yet split into over-$v_{\max}$ vs.\ near
+Rollouts cut by the clearance check: No-Op 78\% / 85\%, CBF 0\% (the filter alone
+keeps every motion out of the buffer). Braking: 28\% / 14\%, not yet split into over-$v_{\max}$ vs.\ near
 obstacles.}
 
 \begin{table*}[t]
@@ -435,14 +439,14 @@ little effect.}
 \begin{figure}[t]
   \centering
   \includegraphics{fig_cbf_sweep}
-  \caption{\protect\TODO{Approach success, spline collisions and braking vs.\ look-ahead
+  \caption{\protect\TODO{Approach success, rollouts cut by the clearance check and braking vs.\ look-ahead
   $l$ for three $\alpha$, with the No-Op baseline.}}\label{fig:sweep}
 \end{figure}
 
 \subsection{Limitations}
 \TODO{Stairs marked sittable (hallway bag, frame 149); goal validity is true by
 construction (no ground-truth seat labels); narrow turns / forward-only;
-spline corner-cutting; seats beyond the 7\,m window; costmap from depth, not
+the path follows the tree's rollouts (not smoothed, not optimal); seats beyond the 7\,m window; costmap from depth, not
 the robot's own; no closed-loop test on the robot.}
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
