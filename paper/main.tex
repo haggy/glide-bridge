@@ -87,7 +87,7 @@ map~\cite{gibson1979ecological} that marks where in the scene sitting is
 possible, and any place next to a sittable surface is acceptable. Second, the
 robot does not set its own speed. The person pushes the Glide at whatever pace
 they choose; the robot only commands its yaw rate and can brake. It also drives
-forward only and turns at a limited rate, so it cannot turn on the spot to get
+at a limited rate (the user's speed) so it cannot turn itself on the spot to get
 out of a tight space. Sampling-based planners such as RRT~\cite{lavalle1998rrt}
 and RRT*~\cite{karaman2011sampling} need a goal point and assume the robot
 controls its motion, and so does CBF-RRT~\cite{yang2019cbfrrt}, which uses
@@ -205,8 +205,8 @@ $\omega_{\max}=0.6$\,rad/s is that of the Glide's differential steering mode, an
 $v_{\max}=1.2$\,m/s, a brisk walking pace, is the highest speed the safety condition
 must hold for. To simulate motions in the planner, the person's speed is replaced by
 a planning speed $v_{\text{plan}}=0.5$\,m/s, which gives a minimum turning radius of
-$v_{\text{plan}}/\omega_{\max}\approx0.83$\,m. The model has no reverse: the Glide
-only moves forward and cannot turn in place. For constant $(v,\omega)$ over a
+$v_{\text{plan}}/\omega_{\max}\approx0.83$\,m. The model cannot reverse itself 
+and cannot turn in place. For constant $(v,\omega)$ over a
 step $\Delta t$, the model~\eqref{eq:model} is integrated exactly as an arc of radius
 $v/\omega$.
 
@@ -659,9 +659,9 @@ The experiments measure the planner, not whether the places it reaches can or sh
 
 \textit{Planning.} The tree is not optimal and its path is not smoothed, so paths
 are longer and less regular than a person's, and they change between frames
-because each frame is planned from scratch. Because the Glide moves forward only,
-the tree can fail to find a way through narrow turns (Fig.~\ref{fig:approach-fail}). Seats outside the 7\,m costmap window are not
-seen, and unknown cells count as free.
+because each frame is planned from scratch. Because the planner considers only forward 
+motion at the planning speed, it cannot plan the reversing manoeuvres a person would 
+use to get through a narrow turn, and the tree can fail there (Fig.~\ref{fig:approach-fail}).
 
 \textit{Evaluation.} The costmaps are rebuilt from the recorded depth images rather
 than taken from the robot's navigation stack, and an approach problem uses the
