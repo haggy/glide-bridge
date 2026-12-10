@@ -14,7 +14,11 @@
 \overrideIEEEmargins          % needed to meet printer requirements
 
 \input{preamble/common}
-\input{preamble/reviewDraft}       % <--- drafts: review version (line numbers). Comment out for the final PDF.
+% Review version (line numbers, "For Review Only", author hidden) unless \finalversion
+% is defined; the named final PDF is built with paper/build_final.sh (-> main_final.pdf).
+\ifdefined\finalversion\else
+\input{preamble/reviewDraft}       % <--- drafts: review version (line numbers).
+\fi
 % \input{preamble/reviewDraftClean} % <--- if commenting the line above gives errors, uncomment this for one compile
 
 % Generated figures and tables: main_results.py writes them to the repo's figures/.

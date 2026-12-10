@@ -34,6 +34,8 @@ the project's `figures/` folder and change `\newcommand{\gen}{../figures/}` to
 
 ## Versions
 
-Drafts use the review version (line numbers, "For Review Only", author hidden):
-`\input{preamble/reviewDraft}` near the top of `main.tex`. For the final PDF, comment that
-line out. The course wants 6–8 pages, two columns.
+`main.pdf` (what `latexmk -pdf main.tex` and the editor build) is the review version: line
+numbers, "For Review Only", author hidden (`preamble/reviewDraft`). The final,
+non-anonymous PDF is `main_final.pdf`, built by `./build_final.sh`: it defines
+`\finalversion`, which skips the review preamble, and uses its own jobname so its aux files
+don't clash with the draft's. The course wants 6–8 pages, two columns.

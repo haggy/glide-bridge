@@ -29,5 +29,6 @@ paper/*.synctex.gz
 paper/*.fdb_latexmk
 paper/*.fls
 paper/main.pdf
+paper/main_final.pdf
 paper/*.upa
 paper/*.upb
