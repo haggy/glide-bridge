@@ -233,37 +233,13 @@ some $\alpha>0$, every state has an input with
   \label{eq:cbf}
 \end{equation}
 In general, $\alpha$ may be any extended class-$\mathcal K$ function; a
-constant gain suffices here. Any locally Lipschitz
-controller whose inputs satisfy~\eqref{eq:cbf} renders $\mathcal C$ forward
-invariant: a trajectory that starts in $\mathcal C$ stays in it. Inside
-$\mathcal C$ the condition allows $h$ to decrease, but never faster than
-$\alpha h$, so the state may approach the boundary only ever more slowly. Since
-condition~\eqref{eq:cbf} is linear in $u$, a nominal command $u_{\text{nom}}$ can be made
-safe by the quadratic program
-\begin{equation}
-  \min_{u\in\mathcal U}\ {(u-u_{\text{nom}})}^\top H\,(u-u_{\text{nom}})
-  \quad\text{s.t.}~\eqref{eq:cbf},
-  \label{eq:cbfqp}
-\end{equation}
-with $H$ positive definite, which changes the nominal command only when it would
-violate the condition. This program is called a safety filter. Several barriers can
-be enforced together, one constraint each. Two caveats apply in practice: the
-program can be infeasible when the input set is bounded, and a controller that
-samples it every $\Delta t$ and holds the result satisfies~\eqref{eq:cbf} only at the
-sampling instants.
-
-\subsection{CBF-RRT}\label{sec:cbfrrt}
-RRT~\cite{lavalle1998rrt} grows a tree from the start state. Each iteration samples
-a point, finds the nearest node of the tree, steers from that node toward the
-sample, and adds the new state if the motion is collision-free. The search ends
-when a node reaches the goal. CBF-RRT~\cite{yang2019cbfrrt} replaces the steering
-and the collision check with a forward simulation of the closed-loop system: a
-nominal controller drives toward the sample, and every control it produces passes
-through the safety filter~\eqref{eq:cbfqp} before it is applied. Every edge is
-therefore a trajectory the filtered system would actually follow, and it is safe by
-construction rather than by checking. The planner in Section~\ref{sec:method} keeps
-this structure, with a goal region from perception, the person's speed bounded
-rather than chosen, and a filter that can steer as well as brake.
+constant gain suffices here. Any locally Lipschitz controller whose inputs
+satisfy~\eqref{eq:cbf} renders $\mathcal C$ forward invariant: a trajectory that
+starts in $\mathcal C$ stays in it. The condition is linear in $u$, so a quadratic
+program that minimally changes a nominal command subject to~\eqref{eq:cbf} makes
+that command safe; this program is called a safety filter. If the filter is
+evaluated every $\Delta t$ and its output held in between, the condition holds only
+at the sampling instants.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{PROPOSED METHOD}\label{sec:method}
@@ -391,7 +367,10 @@ $\kappa=0.25$, chosen from the sweep in Section~\ref{sec:experiments}
 
 \subsection{CBF-RRT to the goal region}\label{sec:rrt}
 The planner is CBF-RRT~\cite{yang2019cbfrrt} with the goal region as its target
-(Algorithm~\ref{algo:cbfrrt}). With probability $0.2$ it samples the centre of a
+(Algorithm~\ref{algo:cbfrrt}). Like RRT~\cite{lavalle1998rrt}, it grows a tree by
+sampling a point and extending the nearest node toward it, but instead of steering
+and then checking the motion for collisions, it simulates the closed loop with every
+control passed through the safety filter, so each edge is safe by construction. With probability $0.2$ it samples the centre of a
 random goal cell, otherwise a uniform point on the costmap. The node to extend is
 the one that minimizes the distance to the sample plus $0.3$\,m per radian of
 heading change needed to face it, which prefers nodes already pointing at the
