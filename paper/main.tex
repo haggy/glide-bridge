@@ -28,8 +28,8 @@ Where Can I Sit? Safe Path Planning to Affordance-Defined Goals\\
 for a Human-Propelled Guide Robot
 }
 
-\author{Dave Hagman$^{1}$%
-\thanks{$^{1}$Dave Hagman is with Boston University, Boston, MA 02215, USA.}%
+\author{Dave Hagman%
+\thanks{Dave Hagman is with Boston University, Boston, MA 02215, USA.}%
 }
 
 \begin{document}
@@ -39,27 +39,97 @@ for a Human-Propelled Guide Robot
 \pagestyle{empty}
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% Numbers quoted below come from figures/results.json (filters, frames_meta).
+% Re-check them if the planner changes (e.g. the proposed handle constraint).
 \begin{abstract}
-\TODO{3--4 short paragraphs: problem; (optional) challenges; key ideas of the
-solution and what is new; how it is evaluated, ending with the headline result
-(approach success 91\% $\to$ 98\% with the CBF, \texttt{results.json}:
-\texttt{filters}). No citations, minimal math. Proposal abstract is the starting
-point, but it describes simulated rooms: update to real Glide recordings.}
+People who are blind or have low vision now have robotic alternatives to a cane
+or a guide dog. The Glide is one: the user pushes it forward and it steers around
+obstacles. A natural request to such a device is ``I need to sit'', and
+answering it means finding somewhere to sit and guiding the person there without collisions.
+Standard motion planners assume the goal is a single known point and that the
+robot controls its own speed. Neither holds here.
+
+The goal comes from perception: an affordance map, estimated from the robot's
+camera, of where sitting is possible. It is a region next to any sittable
+surface, not a point. The person sets the walking speed; the Glide can only steer
+and brake, drives forward only, and has a limited turn rate.
+
+I combine a sampling-based planner with control barrier functions (CBF-RRT). The
+goal region is read from the affordance heatmap projected into the robot's local
+costmap. Every motion in the tree, and every command at run time, passes through
+a CBF safety filter that keeps clearance both at the robot and at a point ahead
+of it, so it can steer as well as brake. Because stopping is always safe, the
+filter is feasible everywhere in the safe set, and its two-variable quadratic
+program has a closed-form solution, cheap enough to run at every tree extension.
+
+I evaluate the planner on real recordings from the Glide in four indoor scenes,
+with goals from a trained affordance model. On 392 approach problems, each
+started from where the Glide was three seconds earlier, the safety filter raises
+planning success
+from 91\% to 98\% and reduces smoothed paths that enter the obstacle buffer from
+10 to 3, while braking on 13\% of the commands.
 \end{abstract}
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{INTRODUCTION}\label{sec:intro}
 
-\TODO{Why the problem matters (blind / low-vision users, ``I need to sit'',
-the Glide~\cite{glidance2026}). Informal problem: goal is a region from an
-affordance map, not a point; the person sets the speed, the robot steers and can
-brake. Overview of the technique (CBF-RRT~\cite{yang2019cbfrrt} with a CBF-QP
-filter~\cite{ames2017control,ames2019cbf}). Say early that evaluation is on real
-Glide recordings rather than the proposal's simulated rooms, and why.}
+People who are blind or have low vision travel with a cane, a guide dog, or,
+increasingly, a robotic aid. The Glide~\cite{glidance2026} (Fig.~\ref{fig:glide})
+is a wheeled guide that the user pushes like a walker: it carries cameras, finds
+obstacles, and steers its wheels to lead the person around them. A natural
+request to such a device is ``I need to sit'', and answering it means two things:
+finding somewhere to sit, which could be a chair, a bench or a low wall, and
+guiding the person there without hitting anything on the way.
 
-\TODO{Contributions (bulleted list is fine): e.g.\ goal region from an affordance
-heatmap; a CBF that brakes and steers for a person-propelled platform; evaluation
-on N recordings / 392 approach problems.}
+Both parts break assumptions that standard motion planners make. First, the goal
+is not a known point. It comes from perception, as an affordance
+map~\cite{gibson1979ecological} that marks where in the scene sitting is
+possible, and any place next to a sittable surface is acceptable. Second, the
+robot does not set its own speed. The person pushes the Glide at whatever pace
+they choose; the robot only commands its yaw rate and can brake. It also drives
+forward only and turns at a limited rate, so it cannot turn on the spot to get
+out of a tight space. Sampling-based planners such as RRT~\cite{lavalle1998rrt}
+and RRT*~\cite{karaman2011sampling} need a goal point and assume the robot
+controls its motion, and so does CBF-RRT~\cite{yang2019cbfrrt}, which uses
+control barrier functions (CBFs)~\cite{ames2017control,ames2019cbf} to make every
+branch of the tree safe by construction.
+
+This paper adapts CBF-RRT to these conditions. The goal region is read directly
+from the affordance heatmap after it is projected into the robot's local costmap
+(Fig.~\ref{fig:pipeline}). Safety is a CBF on the clearance to obstacles, taken
+both at the robot and at a point a short distance ahead of it. The clearance at
+the robot alone can only be kept by braking, because its rate of change does not
+depend on the yaw rate. The point ahead brings steering in. The resulting safety
+filter is a quadratic program in the speed and the yaw rate; it lowers the
+person's speed only when steering is not enough, and it is always feasible on
+the safe set because stopping is always safe. The same filter shapes every edge
+of the tree and the command sent to the Glide.
+
+Rather than simulated rooms, I evaluate the planner on recordings from the Glide
+itself, pushed through a classroom, hallways and an atrium, and two lounges. The
+goals come from a sittability model run on the recorded camera images, so the
+evaluation includes the errors of real perception and real costmaps, such as a
+staircase marked as sittable. Each problem plans on the costmap of a frame with
+a seat in it, from the pose the Glide had a few seconds earlier, and the path the
+person actually walked serves as a reference.
+
+The contributions of this paper are:
+\begin{itemize}
+\item a planner whose goal is a region defined by a perceived affordance, read
+  directly from the robot's costmap, rather than a labeled object or a point;
+\item a CBF safety filter for a person-propelled platform that keeps clearance at
+  the robot and ahead of it, chooses between steering and braking, is feasible
+  everywhere in the safe set, and has a closed-form solution, so it is cheap
+  enough to run at every tree extension;
+\item an evaluation on 940 frames and 392 approach problems from real Glide
+  recordings in four indoor scenes, which shows that the filter raises planning
+  success from 91\% to 98\% compared with the same planner without it.
+\end{itemize}
+
+Section~\ref{sec:related} reviews related work and Section~\ref{sec:prelim}
+introduces the Glide model and CBFs. Section~\ref{sec:method} describes the goal
+region, the safety filter and the planner, and Section~\ref{sec:experiments}
+evaluates them. Section~\ref{sec:conclusions} concludes.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{RELATED WORK}\label{sec:related}

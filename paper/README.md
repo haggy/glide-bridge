@@ -22,7 +22,9 @@ Locally, with a TeX distribution installed:
     uv run python demos/cbf/main_results.py      # from the repo root: figures + tables
     cd paper && latexmk -pdf main.tex
 
-Lint with `chktex -q main.tex`, run from `paper/` so it picks up `.chktexrc`. That file
+Lint with `chktex -q -I0 main.tex`, run from `paper/` so it picks up `.chktexrc`. `-I0`
+keeps chktex out of `\input` files: without it, it also lints the template's preamble
+(dozens of warnings that aren't ours) and complains it can't open the `\gen` tables. `.chktexrc`
 only stops chktex from flagging algorithm keywords such as `\State` and the class switches
 (warning 1); every other warning is fixed in the source. Keep it at 0 warnings.
 
