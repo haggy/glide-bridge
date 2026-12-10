@@ -672,9 +672,23 @@ computer.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{CONCLUSIONS}\label{sec:conclusions}
-\TODO{What was learned (not the abstract again); future work: closed-loop run on
-the Glide, nearest-chair and RRT* baselines, heading at the goal, curvature-space
-planning, keeping the tree between frames.}
+% First pass (2026-12-10).
+The experiments show that the CBF filter matters less for the final path than for
+how the tree grows. CBF ablation showed that the paths keep the same clearance. What
+changed is that the filter steers a motion around an obstacle instead of letting
+the clearance check cut it short, so the tree reaches goal regions that the unfiltered
+planner runs out of iterations on. The look-ahead point is what lets the filter
+steer, but its distance must stay short. Beyond about 0.5\,m it blocks turns the
+Glide could make and success falls below that of the unfiltered planner. Finally,
+reading the goal from an affordance map makes the planner only as reliable as the
+map.
+
+Future work starts with a closed-loop test on the Glide, with the planner's yaw
+rate actually steering the user based on the plan. The comparison should include the proposal's
+nearest-chair and RRT* baselines, a goal that also constrains the final heading,
+reversing manoeuvres for narrow turns, and a tree kept between frames instead of
+rebuilt at every frame. The assumption that stopping is always safe also needs
+study for a person walking in public spaces.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 % \section*{ACKNOWLEDGMENT}
