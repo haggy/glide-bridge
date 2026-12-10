@@ -350,16 +350,12 @@ work.
 \end{algorithm}
 
 \subsection{Path tracking}\label{sec:tracking}
-The path is the chosen branch itself: the states of its rollouts, one every
-$\Delta t$, about 5\,cm apart at the planning speed. I do not try to smooth it. Every one
-of these states was simulated with the filter and passed the clearance check, so
-the path keeps the tree's clearance, and its curvature never exceeds what the
-filtered model can follow. A spline through the branch's nodes would be smoother
-but would cut corners into the buffer. To follow the path, the robot aims at the
-point $0.8$\,m further along it than the closest point, with a proportional yaw rate
-limited to $\omega_{\max}$. This command, with the person's current speed as
-$v_{\text{nom}}$, goes through the filter~\eqref{eq:qp} once more before it is sent
-to the Glide.
+The path is the chosen branch: the states of its rollouts, one every
+$\Delta t$, about 5\,cm apart at the planning speed. I do not try to smooth it. 
+To follow the path, the robot aims at the point $0.8$\,m further along it 
+than the closest point, with a yaw rate limited to $\omega_{\max}$. 
+This command, with the person's current speed as $v_{\text{nom}}$, goes through the 
+filter~\eqref{eq:qp} once more before it is sent to the Glide.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{EXPERIMENTS}\label{sec:experiments}
