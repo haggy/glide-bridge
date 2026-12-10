@@ -43,24 +43,23 @@ for a Human-Propelled Guide Robot
 % Re-check them if the planner changes (e.g. the proposed handle constraint).
 \begin{abstract}
 People who are blind or have low vision now have robotic alternatives to a cane
-or a guide dog. The Glide is one: the user pushes it forward and it steers around
-obstacles. A natural request to such a device is ``I need to sit'', and
-answering it means finding somewhere to sit and guiding the person there without collisions.
+or a guide dog. The Glide is a robotic guide that the user pushes forward and it steers around
+obstacles. A task that is especially difficult for visually-impaired people is finding places to rest.
+To assist users with this, the Glide must find somewhere to sit and guide the user there without collisions. 
 Standard motion planners assume the goal is a single known point and that the
-robot controls its own speed. Neither holds here.
+robot controls its own speed. That is not the case here.
 
 The goal comes from perception: an affordance map, estimated from the robot's
-camera, of where sitting is possible. It is a region next to any sittable
-surface, not a point. The person sets the walking speed; the Glide can only steer
-and brake, drives forward only, and has a limited turn rate.
+camera, of where sitting is possible. Instead of a point it is a region next to any sittable
+surface. The robot's speed is determined by the user. The Glide can only steer
+and brake, and has a limited turn rate.
 
 I combine a sampling-based planner with control barrier functions (CBF-RRT). The
 goal region is read from the affordance heatmap projected into the robot's local
-costmap. Every motion in the tree, and every command at run time, passes through
+costmap. Every command and motion in the tree passes through
 a CBF safety filter that keeps clearance both at the robot and at a point ahead
-of it, so it can steer as well as brake. Because stopping is always safe, the
-filter is feasible everywhere in the safe set, and its two-variable quadratic
-program has a closed-form solution, cheap enough to run at every tree extension.
+of it so it can steer as well as brake. Because stopping never reduces the clearance
+to an obstacle, it is always considered feasible.
 
 I evaluate the planner on real recordings from the Glide in four indoor scenes,
 with goals from a trained affordance model. On 392 approach problems, each
