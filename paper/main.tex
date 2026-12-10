@@ -395,7 +395,7 @@ or after a budget of 0.25\,s.
 
 With the CBF filter, the rollout's check on $h_0$ is a backstop for the
 sample-and-hold approximation. With no filter, it is the only thing that keeps the tree collision-free, which makes that baseline a standard
-kinodynamic RRT\@. I count how often this check cuts a rollout short: it measures how
+RRT\@. I count how often this check cuts a rollout short: it measures how
 much of the tree's safety comes from the filter itself rather than from the check
 (Section~\ref{sec:experiments}). CBF-RRT stops at the first solution and is not asymptotically
 optimal; rewiring as in LQR-CBF-RRT*~\cite{yang2023lqrcbfrrt} is left for future
@@ -433,14 +433,68 @@ filter~\eqref{eq:qp} once more before it is sent to the Glide.
 \section{EXPERIMENTS}\label{sec:experiments}
 
 \subsection{Data and setup}\label{sec:setup}
-\TODO{Four Glide recordings (scenes in Table~\ref{table:metrics});
-perception run once offline; costmaps rebuilt from depth (7\,m window, 0.05\,m
-cells); walking speed from pose differences (odom twist is wrong). Two kinds of
-problem: from the current pose, and approach problems started 3\,s before the
-seat frame. Metrics: success, planning time, path length, min $h$ on the path,
-share of rollouts cut by the clearance check (replaces the proposal's collision
-count: the path is the branch, so it cannot enter the buffer), braking rate. Timings measured with parallel runs. Baseline:
-No-Op filter. Note the proposal's nearest-chair and RRT* baselines if not run.}
+% First pass (2026-12-09). Sources: demos/cbf/export_frames.py,
+% src/nav/synthetic_costmap.py, src/planner_cbf/evaluate.py, results.json (frames_meta).
+\textit{Recordings.} I use four recordings of a Glide prototype pushed by a
+person through indoor spaces in November 2026: a classroom, a route
+through hallways, an atrium and a cafe, a lounge and cafe by day, and an atrium
+lounge at night (Table~\ref{table:metrics}). Together they last about 6 minutes,
+at a median walking speed of 0.7 to 0.8\,m/s. The Glide's wheels were not
+commanded during the recordings. The planner runs offline on every second frame
+of the forward RGB-D camera, about three frames per second, which gives 940
+frames.
+
+\textit{Planner inputs.} Perception runs once per frame, before planning: the
+affordance model (checkpoint fixed for all experiments) produces the heatmap, which
+is projected into the costmap as described in Section~\ref{sec:goal}. The Glide's
+own recorded costmaps leave most cells unknown, so I rebuild the local costmap from
+the forward depth images and odometry with the robot's navigation settings: a
+7\,m$\times$7\,m window centred on the robot, 5\,cm cells, obstacles marked up to
+3.4\,m away and cleared along the camera rays, and the inflation of
+Section~\ref{sec:clearance}. Obstacles are points between a height threshold and
+1.5\,m above the fitted floor, plus drop-offs below it. The pose comes from the
+odometry at the depth image's timestamp. The walking speed, which is the nominal
+speed of the tracking command, is computed from the displacement of the odometry
+pose over $\pm0.25$\,s, because the velocity reported in the odometry messages does
+not match the motion of the pose.
+
+\textit{Planning problems.} I evaluate two kinds of problem. In the first, the
+planner starts from the robot's pose at each frame, as it would when running live.
+Only the 443 frames whose costmap contains a goal region count. Because a seat
+usually enters the costmap only when the person is already near it, these paths are
+short. In the second, the \emph{approach problems}, the planner uses the costmap of
+a frame with a seat in view but starts from the pose the Glide had 3\,s
+($\pm0.5$\,s) earlier, as if the seat had been seen from there. The person's actual
+walk between the two poses serves as a reference. I drop problems whose start is
+within 0.3\,m of the edge of the costmap window or already inside the goal region,
+which leaves 392 problems, with a median distance of 2.1\,m between the start and
+the robot's position at the goal frame.
+
+\textit{Metrics.} The proposal planned to measure success rate, planning time, path
+length, collisions, and whether the path ends at a sittable place. I report the
+success rate (the share of problems with a goal region in which the tree reached
+it), the median planning time, and the median path length and lowest clearance
+$h_0$ along the path over successful plans. The proposal's collision count no longer
+applies: the path is the tree's branch, every state of which passed the clearance
+check, so it never enters the buffer. Instead I report the share of rollouts
+that the clearance check cut short, which measures how much of the tree's safety
+comes from the filter rather than from the check. I also report how often the
+filter brakes the tracking command below the person's speed. Goal validity holds
+by construction, since the path ends in the goal region; whether the goal is really
+a place to sit depends on the affordance model, which I discuss in
+Section~\ref{sec:limitations}.
+
+\textit{Baseline and implementation.} The baseline is the same planner with a
+No-Op filter, which passes the nominal command through with the yaw rate clipped to
+$\omega_{\max}$. Its tree is then kept clear of obstacles only by the rollout's
+clearance check, which makes it a standard RRT\@. The proposal's other
+baselines (the nearest object labeled as a chair, a fixed-speed safety rule, and
+RRT*) were designed for simulated rooms with labeled furniture and are not
+evaluated here as implementation on the real platform was prioritized. 
+The planner is written in Python with NumPy and OpenCV\@. All runs use
+the parameters of Section~\ref{sec:method} and a fixed random seed, so the results
+are reproducible except for the timings. Planning times were measured on a desktop
+CPU (AMD Ryzen 7 3800X) with eight planning runs in parallel.
 
 \begin{table*}[t]
   % Draft caption (2026-12-09); numbers from figures/results.json.
@@ -545,7 +599,7 @@ little effect.}
   $\alpha=1$\,s$^{-1}$.}\label{fig:sweep}
 \end{figure}
 
-\subsection{Limitations}
+\subsection{Limitations}\label{sec:limitations}
 \TODO{Stairs marked sittable (hallway bag, frame 149); goal validity is true by
 construction (no ground-truth seat labels); narrow turns / forward-only;
 the path follows the tree's rollouts (not smoothed, not optimal); seats beyond the 7\,m window; costmap from depth, not
