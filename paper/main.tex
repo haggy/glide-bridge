@@ -1,0 +1,299 @@
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% ME 570 final paper: "Where Can I Sit?"  Skeleton on the course template
+% (20xx-confName-shortDescription.zip, ieeeconf). See paper/README.md.
+%
+% Prose is the author's. The \TODO{} notes say what each part should contain and
+% where its material is; delete them as sections get written. Equations and the
+% algorithm below are taken from the code (src/planner_cbf/safety.py, rrt.py):
+% check them against your own derivation before keeping them.
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\documentclass[letterpaper, 10 pt, conference]{ieeeconf}
+
+\IEEEoverridecommandlockouts  % needed for \thanks
+\overrideIEEEmargins          % needed to meet printer requirements
+
+\input{preamble/common}
+\input{preamble/reviewDraft}       % <--- drafts: review version (line numbers). Comment out for the final PDF.
+% \input{preamble/reviewDraftClean} % <--- if commenting the line above gives errors, uncomment this for one compile
+
+% Generated figures and tables: main_results.py writes them to the repo's figures/.
+% On Overleaf, upload them into this project's figures/ folder and set \gen to figures/
+% (\gen is only used for the tables; \graphicspath already looks in both places).
+\newcommand{\gen}{../figures/}
+\graphicspath{{../figures/}{figures/}}
+
+\title{\LARGE \bf
+Where Can I Sit? Safe Path Planning to Affordance-Defined Goals\\
+for a Human-Propelled Guide Robot
+}
+
+\author{Dave Hagman$^{1}$%
+\thanks{$^{1}$Dave Hagman is with Boston University, Boston, MA 02215, USA.}%
+}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+\pagestyle{empty}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{abstract}
+\TODO{3--4 short paragraphs: problem; (optional) challenges; key ideas of the
+solution and what is new; how it is evaluated, ending with the headline result
+(approach success 91\% $\to$ 98\% with the CBF, \texttt{results.json}:
+\texttt{filters}). No citations, minimal math. Proposal abstract is the starting
+point, but it describes simulated rooms: update to real Glide recordings.}
+\end{abstract}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{INTRODUCTION}\label{sec:intro}
+
+\TODO{Why the problem matters (blind / low-vision users, ``I need to sit'',
+the Glide~\cite{glidance2026}). Informal problem: goal is a region from an
+affordance map, not a point; the person sets the speed, the robot steers and can
+brake. Overview of the technique (CBF-RRT~\cite{yang2019cbfrrt} with a CBF-QP
+filter~\cite{ames2017control,ames2019cbf}). Say early that evaluation is on real
+Glide recordings rather than the proposal's simulated rooms, and why.}
+
+\TODO{Contributions (bulleted list is fine): e.g.\ goal region from an affordance
+heatmap; a CBF that brakes and steers for a person-propelled platform; evaluation
+on N recordings / 392 approach problems.}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{RELATED WORK}\label{sec:related}
+
+\TODO{From the proposal, four paragraphs. Sampling-based planning~\cite{lavalle1998rrt,karaman2011sampling}; control barrier functions~\cite{ames2017control,ames2019cbf,yang2019cbfrrt,yang2023lqrcbfrrt,kolathaya2019issf};
+affordances~\cite{gibson1979ecological,do2018affordancenet}; learned planners~\cite{carvalho2024mpd,hassidof2025ditree}. Contrast each with this paper.}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{PRELIMINARIES}\label{sec:prelim}
+
+\subsection{Notation}
+\TODO{State $x=(p,\theta)\in\real{2}\times S^1$ in the odom frame; input
+$u=(v,\omega)$; $\hat u=(\cos\theta,\sin\theta)$, $\hat n=(-\sin\theta,\cos\theta)$;
+units (m, s, rad).}
+
+\subsection{Glide model}\label{sec:model}
+\TODO{Unicycle with a person-set speed. Limits from \texttt{results.json}:
+\texttt{limits}. Photo of the Glide (Fig.~\ref{fig:glide}) with the measured
+dimensions.}
+\begin{equation}
+  \begin{gathered}
+    \dot p = v\,\hat u, \qquad \dot\theta = \omega,\\
+    0\le v\le \min(v_{\text{nom}}, v_{\max}),\qquad |\omega|\le\omega_{\max}
+  \end{gathered}
+  \label{eq:model}
+\end{equation}
+% v_max = 1.2 m/s, omega_max = 0.6 rad/s, v_plan = 0.5 m/s (tree rollouts).
+
+\begin{figure}[t]
+  \centering
+  % TODO: photo(s) of the Glide (put the files in paper/figures/). Real photos may
+  % be JPG/PNG; size them with width=\columnwidth here.
+  \fbox{\parbox[c][1.6in][c]{0.9\columnwidth}{\centering Glide photo placeholder}}
+  \caption{\protect\TODO{The Glide: up and down cameras, wheels, handle. Measured:
+  wheel-to-wheel width 24\,cm, wheel diameter 19\,cm, front of body to handle
+  68\,cm, forward camera 50.5\,cm behind the front.}}\label{fig:glide}
+\end{figure}
+
+\subsection{Control barrier functions}\label{sec:cbf}
+\TODO{Definition of a CBF and the condition $\dot h\ge-\alpha h$~\cite{ames2017control,ames2019cbf}; forward invariance of $\{h\ge0\}$; the CBF-QP
+as a safety filter.}
+
+\subsection{CBF-RRT}
+\TODO{RRT~\cite{lavalle1998rrt} and CBF-RRT~\cite{yang2019cbfrrt}: each edge is a
+forward simulation with every control passed through the CBF-QP.}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{PROPOSED METHOD}\label{sec:method}
+
+\TODO{One paragraph overview of the pipeline (Fig.~\ref{fig:pipeline}):
+camera $\to$ affordance heatmap $\to$ seat cells in the costmap $\to$ goal region
+$\to$ CBF-RRT $\to$ B-spline $\to$ filtered command.}
+
+\begin{figure*}[t]
+  \centering
+  \subfloat[]{\includegraphics{fig_pipeline_camera}\label{fig:pipeline-camera}}\hfill
+  \subfloat[]{\includegraphics{fig_pipeline_plan}\label{fig:pipeline-plan}}\hfill
+  \subfloat[]{\includegraphics{fig_pipeline_zoom}\label{fig:pipeline-zoom}}
+
+  \includegraphics{fig_legend}
+  \caption{\protect\TODO{One frame end to end (hallway bag, frame 192,
+  \texttt{results.json}: \texttt{example}).
+  \protect\subref{fig:pipeline-camera} color image with affordance heatmap;
+  \protect\subref{fig:pipeline-plan} costmap with seat cells, goal region, $h=0$,
+  tree, branch and spline; \protect\subref{fig:pipeline-zoom} zoom on the robot.}}\label{fig:pipeline}
+\end{figure*}
+
+\subsection{Goal region from the affordance map}\label{sec:goal}
+\TODO{Seat cells = heatmap cells marked by \texttt{bev2costmap}; goal region =
+free cells within 1.0\,m of a seat cell. Seats themselves are obstacles.
+Perception comes from the separate EC 518 model: cite/describe briefly.}
+
+\subsection{Clearance barrier}\label{sec:clearance}
+\TODO{Blocked cells (occupancy $\ge 99$, i.e.\ the costmap already inflated by the
+0.2\,m robot radius; compare with the measured 24\,cm width); unknown cells free;
+$d(p)$ = Euclidean distance transform, bilinear, central-difference gradient.}
+\begin{equation}
+  h_0(x) = d(p) - r_o, \qquad r_o = 0.05\,\text{m}
+  \label{eq:h0}
+\end{equation}
+
+\subsection{Look-ahead CBF safety filter}\label{sec:qp}
+\TODO{Why $h_0$ alone can only brake ($\dot h_0$ has no $\omega$); the
+look-ahead point $q=p+l\hat u$ brings steering in. The proposal planned a
+CBF robust to any walking speed: explain the change to braking (the Glide has brakes).}
+\begin{gather}
+  h_l(x) = d(q) - r_o,\qquad q = p + l\,\hat u, \label{eq:hl}\\
+  \dot h_0 = v\,{\nabla d(p)}^\top\hat u, \qquad
+  \dot h_l = v\,{\nabla d(q)}^\top\hat u + l\,\omega\,{\nabla d(q)}^\top\hat n. \label{eq:hdot}
+\end{gather}
+\begin{equation}
+  \begin{aligned}
+    \min_{v,\omega}\quad & \frac{{(v-v_{\text{nom}})}^2}{v_{\max}^2}
+      + \kappa\,\frac{{(\omega-\omega_{\text{nom}})}^2}{\omega_{\max}^2}\\
+    \text{s.t.}\quad & \dot h_0 \ge -\alpha h_0,\qquad \dot h_l \ge -\alpha h_l,\\
+    & 0\le v\le\min(v_{\text{nom}},v_{\max}),\qquad |\omega|\le\omega_{\max}
+  \end{aligned}
+  \label{eq:qp}
+\end{equation}
+\TODO{Feasibility: $(v,\omega)=(0,0)$ satisfies both constraints whenever
+$h_0,h_l\ge0$ $\Rightarrow$ feasible on the whole safe set. Two variables: exact
+solution by enumeration (nominal, projections, vertices), $\approx$52\,$\mu$s.
+Defaults $l=0.5$\,m, $\alpha=1$\,s$^{-1}$, $\kappa=0.25$ (chosen from
+Fig.~\ref{fig:sweep}). Sample-and-hold at $\Delta t=0.1$\,s.}
+
+\subsection{CBF-RRT to the goal region}\label{sec:rrt}
+\TODO{Edges are 0.1\,s-step rollouts of~\eqref{eq:model} up to 1.6\,s with every
+command filtered by~\eqref{eq:qp}; stop when $v<0.05$\,m/s or $h$ would drop below
+$\min(0,h_{\text{start}})$; nearest node by distance $+$ 0.3\,m/rad of heading;
+goal bias 0.2, 600 iterations, 0.25\,s budget; stop at the first node in the goal
+region. Parameters: \texttt{results.json}: \texttt{rrt}.}
+
+\begin{algorithm}[t]
+  \begin{algorithmic}[1]
+    \Require Start $x_0$, field $d$, goal region $\mathcal G$, filter $F$~\eqref{eq:qp}
+    \Ensure Branch from $x_0$ to $\mathcal G$, or failure
+    \State $\mathcal T\gets\{x_0\}$
+    \For{$k\in\{1,\ldots,N\}$} \Comment{until the time budget}
+      \State Sample $s$ (from $\mathcal G$ with probability $0.2$)
+      \State $x_n\gets$ nearest node of $\mathcal T$ to $s$ (distance $+$ heading)
+      \State Roll out from $x_n$ toward $s$: $u\gets F(x,u_{\text{nom}})$ each $\Delta t$
+      \State Add the rollout's end state to $\mathcal T$
+      \If{it lies in $\mathcal G$} \Return its branch \EndIf
+    \EndFor
+    \State \Return failure
+  \end{algorithmic}
+  \caption{\protect\TODO{CBF-RRT to an affordance-defined goal region (check against \texttt{rrt.py}).}}\label{algo:cbfrrt}
+\end{algorithm}
+
+\subsection{Path smoothing and tracking}\label{sec:spline}
+\TODO{Clamped cubic B-spline through the branch's nodes, resampled every 0.05\,m;
+lookahead pursuit (0.8\,m) gives $\omega_{\text{nom}}$; the command at the current
+pose also goes through~\eqref{eq:qp} with $v_{\text{nom}}$ = the person's speed.}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{EXPERIMENTS}\label{sec:experiments}
+
+\subsection{Data and setup}\label{sec:setup}
+\TODO{Four Glide recordings (scenes in Table~\ref{table:metrics});
+perception run once offline; costmaps rebuilt from depth (7\,m window, 0.05\,m
+cells); walking speed from pose differences (odom twist is wrong). Two kinds of
+problem: from the current pose, and approach problems started 3\,s before the
+seat frame. Metrics: success, planning time, path length, min $h$, spline
+collisions ($h<0$), braking rate. Timings measured with parallel runs. Baseline:
+No-Op filter. Note the proposal's nearest-chair and RRT* baselines if not run.}
+
+\begin{table*}[t]
+  \caption{\protect\TODO{Planning from the current pose, CBF, per scene}}\label{table:metrics}
+  \centering
+  \input{\gen table_metrics}
+\end{table*}
+
+\subsection{Planning from the current pose}
+\TODO{Table~\ref{table:metrics}; seed variability (Fig.~\ref{fig:seeds});
+a whole bag over time (Fig.~\ref{fig:sequence}).}
+
+\begin{figure*}[t]
+  \centering
+  \subfloat[Seed 0]{\includegraphics{fig_seeds_0}\label{fig:seeds-0}}\hfill
+  \subfloat[Seed 1]{\includegraphics{fig_seeds_1}\label{fig:seeds-1}}\hfill
+  \subfloat[Seed 2]{\includegraphics{fig_seeds_2}\label{fig:seeds-2}}
+  \caption{\protect\TODO{The same frame planned with three RRT seeds
+  (\texttt{results.json}: \texttt{seeds}).}}\label{fig:seeds}
+\end{figure*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics{fig_sequence}
+  \caption{\protect\TODO{Hallway bag over time: yaw rate, speed (person vs.\ filtered,
+  $v_{\max}$ marked) and clearance $h$.}}\label{fig:sequence}
+\end{figure}
+
+\subsection{Approach problems}
+\TODO{Fig.~\ref{fig:approach}: one solved (183$\to$192), one failed
+(158$\to$166), the person's actual walk for reference; success and length vs.\
+lead time. Table~\ref{table:approach} per scene.}
+
+\begin{figure*}[t]
+  \centering
+  \subfloat[Solved]{\includegraphics{fig_approach_ok}\label{fig:approach-ok}}\hfill
+  \subfloat[Failed]{\includegraphics{fig_approach_fail}\label{fig:approach-fail}}\hfill
+  \subfloat[Lead time]{\includegraphics{fig_approach_lead}\label{fig:approach-lead}}
+  \caption{\protect\TODO{Approach problems (\texttt{results.json}: \texttt{approach}).}}\label{fig:approach}
+\end{figure*}
+
+\begin{table*}[t]
+  \caption{\protect\TODO{Approach problems (start 3\,s early), CBF, per scene}}\label{table:approach}
+  \centering
+  \input{\gen table_approach}
+\end{table*}
+
+\subsection{CBF versus no filter}
+\TODO{Table~\ref{table:filters} (\texttt{results.json}: \texttt{filters}).
+Dense CBF trajectories never left the safe set; remaining dips come from spline
+smoothing. Braking: 28\% / 13\%, not yet split into over-$v_{\max}$ vs.\ near
+obstacles.}
+
+\begin{table*}[t]
+  \caption{\protect\TODO{No-Op vs.\ CBF, all scenes pooled}}\label{table:filters}
+  \centering
+  \input{\gen table_filters}
+\end{table*}
+
+\subsection{Parameter sensitivity}
+\TODO{Fig.~\ref{fig:sweep} (\texttt{results.json}: \texttt{cbf\_sweep}):
+$\alpha$ trades braking against margin; longer $l$ lowers success; $\kappa$ has
+little effect.}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics{fig_cbf_sweep}
+  \caption{\protect\TODO{Approach success, spline collisions and braking vs.\ look-ahead
+  $l$ for three $\alpha$, with the No-Op baseline.}}\label{fig:sweep}
+\end{figure}
+
+\subsection{Limitations}
+\TODO{Stairs marked sittable (hallway bag, frame 149); goal validity is true by
+construction (no ground-truth seat labels); narrow turns / forward-only;
+spline corner-cutting; seats beyond the 7\,m window; costmap from depth, not
+the robot's own; no closed-loop test on the robot.}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{CONCLUSIONS}\label{sec:conclusions}
+\TODO{What was learned (not the abstract again); future work: closed-loop run on
+the Glide, nearest-chair and RRT* baselines, heading at the goal, curvature-space
+planning, keeping the tree between frames.}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% \section*{ACKNOWLEDGMENT}
+% \TODO{Optional: e.g.\ lab members / the Glidance platform.}
+
+\addtolength{\textheight}{-0cm}  % balance the last page's columns by hand at the end
+
+\bibliographystyle{biblio/ieee}
+\bibliography{biblio/IEEEFull,biblio/IEEEConfFull,biblio/OtherFull,biblio/refs}
+
+\end{document}

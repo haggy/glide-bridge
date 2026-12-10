@@ -181,6 +181,8 @@ it (dependencies included). Details: "Paper figures and the code ZIP" in `demos/
   7.16 in text, 8 pt serif, vector PDF, TrueType fonts), one PDF per `\subfloat` panel.
 - Keep results reproducible: fixed RRT seeds, and pin `EXAMPLE_FRAME` (and `APPROACH_OK` /
   `APPROACH_FAIL`) in `main_results.py` once the text refers to a frame.
+- The paper's LaTeX is `paper/main.tex` (course template, see `paper/README.md`). It reads
+  generated figures and tables from `../figures/`; never copy them into `paper/`.
 - Paper prose is the user's: the course allows LLM help only sparingly. Supply figures,
   numbers (`results.json`) and method details; don't draft paper text unless asked.
 - Safety filters take and return a Twist `(v, omega)`: `NoOpFilter` (`"noop"`, baseline)
