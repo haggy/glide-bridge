@@ -139,20 +139,60 @@ evaluates them. Section~\ref{sec:conclusions} concludes.
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{RELATED WORK}\label{sec:related}
 
-\TODO{From the proposal, four paragraphs. Sampling-based planning~\cite{lavalle1998rrt,karaman2011sampling}; control barrier functions~\cite{ames2017control,ames2019cbf,yang2019cbfrrt,yang2023lqrcbfrrt,kolathaya2019issf};
-affordances~\cite{gibson1979ecological,do2018affordancenet}; learned planners~\cite{carvalho2024mpd,hassidof2025ditree}. Contrast each with this paper.}
+% First pass (2026-12-09), adapted from the proposal's Related Work and updated
+% for what was built (braking instead of a robust CBF; no learned planner).
+\textit{Sampling-based planning.} RRT~\cite{lavalle1998rrt} grows a tree of
+random collision-free motions from the start until a branch reaches the goal, and
+RRT*~\cite{karaman2011sampling} rewires the tree so that the path converges to the
+shortest one. Both are usually stated for a goal point or a small ball around it,
+and both assume that the robot controls its own motion. I keep the tree, but the
+goal is a region read from perception, and each branch is a simulated motion of a
+robot whose speed is set by a person.
+
+\textit{Control barrier functions.} A control barrier function (CBF) keeps a system
+inside a safe set by constraining its input at every instant, and the constraint is
+usually enforced by a quadratic program that minimally changes a nominal
+command~\cite{ames2017control,ames2019cbf}. CBF-RRT~\cite{yang2019cbfrrt} passes
+every control of every tree extension through such a program, so the branches are
+safe by construction, and LQR-CBF-RRT*~\cite{yang2023lqrcbfrrt} adds LQR steering
+and rewiring for asymptotic optimality. Both assume that the robot sets all of its
+inputs. Input-to-state safety~\cite{kolathaya2019issf} instead treats inputs the
+controller cannot choose, such as the walking speed, as disturbances; braking makes
+this unnecessary here (Section~\ref{sec:qp}).
+
+\textit{Affordances.} An affordance is what an environment offers an agent, such as
+a surface that can be sat on or walked on~\cite{gibson1979ecological}. Networks such
+as AffordanceNet~\cite{do2018affordancenet} detect affordances in images, mostly for
+robot grasping. These works stop at perception. Here, the affordance map defines
+the planner's goal.
+
+\textit{Learned planners.} Recent work uses diffusion models to propose whole paths
+or samples for a planner~\cite{carvalho2024mpd,hassidof2025ditree}. They can be fast,
+but they need large training sets and give no safety guarantee on their own. They
+were a stretch goal of the proposal and are not used here; a learned sampler could
+replace the uniform sampling of Section~\ref{sec:rrt}, with the CBF filter still
+guaranteeing safety.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{PRELIMINARIES}\label{sec:prelim}
 
 \subsection{Notation}
-\TODO{State $x=(p,\theta)\in\real{2}\times S^1$ in the odom frame; input
-$u=(v,\omega)$; $\hat u=(\cos\theta,\sin\theta)$, $\hat n=(-\sin\theta,\cos\theta)$;
-units (m, s, rad).}
+% First pass (2026-12-09). Symbols match src/planner_cbf/ (glide_model.py, safety.py).
+The state of the Glide is $x=(p,\theta)\in\real{2}\times S^1$: the position
+$p$ of the axle centre in the odometry frame of the costmap and the heading $\theta$,
+counterclockwise from the $x$ axis. The input is $u=(v,\omega)$, the forward speed
+and the yaw rate (positive to the left). I write $\hat u=(\cos\theta,\sin\theta)$
+for the unit heading and $\hat n=(-\sin\theta,\cos\theta)$ for the unit normal to
+its left, $\nabla d$ for the gradient of a scalar field $d$ on the plane, and
+$\lVert\cdot\rVert$ for the Euclidean norm. Lengths are in meters, times in
+seconds and angles in radians.
 
 \subsection{Glide model}\label{sec:model}
-\TODO{Unicycle with a person-set speed. Limits from \texttt{results.json}:
-\texttt{limits}. Refer to the photos and dimensions in Fig.~\ref{fig:glide}.}
+The Glide (Fig.~\ref{fig:glide}) has two wheels on a common axis, each driven by
+its own motor, and a handle that the person holds. The person pushes; the Glide steers by driving its wheels
+differentially, and it can brake. Its drive also offers a small forward assist,
+which I do not use: the planner never pulls the person along. I model it as a unicycle whose speed is chosen by the person and only
+limited by the planner:
 \begin{equation}
   \begin{gathered}
     \dot p = v\,\hat u, \qquad \dot\theta = \omega,\\
@@ -160,7 +200,16 @@ units (m, s, rad).}
   \end{gathered}
   \label{eq:model}
 \end{equation}
-% v_max = 1.2 m/s, omega_max = 0.6 rad/s, v_plan = 0.5 m/s (tree rollouts).
+where $v_{\text{nom}}$ is the speed at which the person pushes. The planner commands
+$\omega$ and may lower $v$ below $v_{\text{nom}}$ by braking. The yaw-rate limit
+$\omega_{\max}=0.6$\,rad/s is that of the Glide's differential steering mode, and
+$v_{\max}=1.2$\,m/s, a brisk walking pace, is the highest speed the safety condition
+must hold for. To simulate motions in the planner, the person's speed is replaced by
+a planning speed $v_{\text{plan}}=0.5$\,m/s, which gives a minimum turning radius of
+$v_{\text{plan}}/\omega_{\max}\approx0.83$\,m. The model has no reverse: the Glide
+only moves forward and cannot turn in place. For constant $(v,\omega)$ over a
+step $\Delta t$, the model~\eqref{eq:model} is integrated exactly as an arc of radius
+$v/\omega$.
 
 \begin{figure}[t]
   \centering
@@ -174,12 +223,47 @@ units (m, s, rad).}
 \end{figure}
 
 \subsection{Control barrier functions}\label{sec:cbf}
-\TODO{Definition of a CBF and the condition $\dot h\ge-\alpha h$~\cite{ames2017control,ames2019cbf}; forward invariance of $\{h\ge0\}$; the CBF-QP
-as a safety filter.}
+Consider a control-affine system $\dot x=f(x)+g(x)u$ with inputs in a set
+$\mathcal U$; the model~\eqref{eq:model} is one, with $f=0$. Let
+$h$ be a continuously differentiable function and $\mathcal C=\{x: h(x)\ge0\}$ the
+safe set. The function $h$ is a CBF~\cite{ames2017control,ames2019cbf} if, for
+some $\alpha>0$, every state has an input with
+\begin{equation}
+  \dot h(x,u)={\nabla h(x)}^\top\bigl(f(x)+g(x)u\bigr)\ge-\alpha\,h(x)
+  \label{eq:cbf}
+\end{equation}
+In general, $\alpha$ may be any extended class-$\mathcal K$ function; a
+constant gain suffices here. Any locally Lipschitz
+controller whose inputs satisfy~\eqref{eq:cbf} renders $\mathcal C$ forward
+invariant: a trajectory that starts in $\mathcal C$ stays in it. Inside
+$\mathcal C$ the condition allows $h$ to decrease, but never faster than
+$\alpha h$, so the state may approach the boundary only ever more slowly. Since
+condition~\eqref{eq:cbf} is linear in $u$, a nominal command $u_{\text{nom}}$ can be made
+safe by the quadratic program
+\begin{equation}
+  \min_{u\in\mathcal U}\ {(u-u_{\text{nom}})}^\top H\,(u-u_{\text{nom}})
+  \quad\text{s.t.}~\eqref{eq:cbf},
+  \label{eq:cbfqp}
+\end{equation}
+with $H$ positive definite, which changes the nominal command only when it would
+violate the condition. This program is called a safety filter. Several barriers can
+be enforced together, one constraint each. Two caveats apply in practice: the
+program can be infeasible when the input set is bounded, and a controller that
+samples it every $\Delta t$ and holds the result satisfies~\eqref{eq:cbf} only at the
+sampling instants.
 
-\subsection{CBF-RRT}
-\TODO{RRT~\cite{lavalle1998rrt} and CBF-RRT~\cite{yang2019cbfrrt}: each edge is a
-forward simulation with every control passed through the CBF-QP.}
+\subsection{CBF-RRT}\label{sec:cbfrrt}
+RRT~\cite{lavalle1998rrt} grows a tree from the start state. Each iteration samples
+a point, finds the nearest node of the tree, steers from that node toward the
+sample, and adds the new state if the motion is collision-free. The search ends
+when a node reaches the goal. CBF-RRT~\cite{yang2019cbfrrt} replaces the steering
+and the collision check with a forward simulation of the closed-loop system: a
+nominal controller drives toward the sample, and every control it produces passes
+through the safety filter~\eqref{eq:cbfqp} before it is applied. Every edge is
+therefore a trajectory the filtered system would actually follow, and it is safe by
+construction rather than by checking. The planner in Section~\ref{sec:method} keeps
+this structure, with a goal region from perception, the person's speed bounded
+rather than chosen, and a filter that can steer as well as brake.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{PROPOSED METHOD}\label{sec:method}
@@ -286,7 +370,7 @@ $\{h_0\ge0\}\cap\{h_l\ge0\}$.
 % The proposal planned a CBF robust to any walking speed (input-to-state safety).
 \textit{Feasibility.} The proposal planned a filter that would remain safe for any
 walking speed, as an uncontrolled disturbance~\cite{kolathaya2019issf}. I later discovered that the
-Glide can brake. Now speed is instead a ``negative speed'' that the filter can lower to slow or stop the user, 
+Glide can brake. Now speed is instead a scalar value that the filter can lower to slow or stop the user, 
 which makes the problem much simpler. The command $(v,\omega)=(0,0)$ gives $\dot h_0=\dot h_l=0$
 and satisfies both constraints whenever $h_0,h_l\ge0$, and it lies inside the input
 bounds. Hence~\eqref{eq:qp} is feasible everywhere in the safe set, and the set is
