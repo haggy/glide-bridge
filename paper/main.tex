@@ -509,8 +509,26 @@ CPU (AMD Ryzen 7 3800X) with eight planning runs in parallel.
 \end{table*}
 
 \subsection{Planning from the current pose}
-\TODO{Table~\ref{table:metrics}; seed variability (Fig.~\ref{fig:seeds});
-a whole bag over time (Fig.~\ref{fig:sequence}).}
+% First pass (2026-12-10). Numbers: results.json (metrics, seeds) and a side run of
+% evaluate.py (failure causes, starts inside the goal region).
+Table~\ref{table:metrics} shows the planner with the CBF filter, started from the
+robot's pose at every frame. It reaches the goal region in 98\% of the 443 frames
+with a goal, with a median planning time of 2.6\,ms. These problems are easy: the
+median path is 0.73\,m long, and in 109 of the frames the robot already stands
+inside the goal region. All eight failures used up the 600 iterations or the
+0.25\,s time budget. The building of the clearance field and the goal region,
+not the tree, dominates the per-frame time (about 42\,ms of a median 45\,ms).
+
+The tree is random, so the path depends on the seed. Fig.~\ref{fig:seeds} plans
+the frame of Fig.~\ref{fig:pipeline} with three seeds: each reaches the armchairs,
+but after 7 to 32 iterations and along paths between 2.5 and 2.8\,m long. Because
+each frame is planned from scratch, the path can change from one frame to the
+next even when the scene does not.
+
+Fig.~\ref{fig:sequence} follows the hallway recording frame by frame. The filter
+seldom changes the yaw rate; where it acts, it mostly brakes, in the stretches
+between 55 and 90\,s where the path passes close to obstacles. The clearance at
+the robot stays positive throughout.
 
 \begin{figure*}[t]
   \centering
@@ -536,9 +554,19 @@ a whole bag over time (Fig.~\ref{fig:sequence}).}
 \end{figure}
 
 \subsection{Approach problems}
-\TODO{Fig.~\ref{fig:approach}: one solved (183$\to$192), one failed
-(158$\to$166), the person's actual walk for reference; success and length vs.\
-lead time. Table~\ref{table:approach} per scene.}
+% First pass (2026-12-10). Numbers: results.json (approach, lead_sweep).
+Starting 3\,s back makes the problems longer: the median path grows to 3.1\,m
+(Table~\ref{table:approach}), and the median planning time to 9.5\,ms. The
+success rate stays at 98\%, between 97\% and 100\% per scene.
+Fig.~\ref{fig:approach-ok} shows a solved problem. The planned path (5.4\,m) is
+about twice as long as the person's walk (2.6\,m): the walk ends where the
+person stood at the goal frame, while the path continues to the armchairs. Fig.~\ref{fig:approach-fail} shows a
+failure: the goal region lies behind a narrow turn that the forward-only Glide,
+with its 0.83\,m minimum turning radius, could not make within 600 iterations.
+Fig.~\ref{fig:approach-lead} varies the lead time from 1 to 4\,s. The median
+path grows from 1.3--2.1\,m to 3.2--4.1\,m, while the success rate stays between
+94\% and 100\% per scene with no consistent trend, so within the 7\,m costmap
+window the distance to the seat is not what limits the planner.
 
 \begin{figure*}[t]
   \centering
@@ -567,10 +595,27 @@ lead time. Table~\ref{table:approach} per scene.}
 \end{table*}
 
 \subsection{CBF versus no filter}
-\TODO{Table~\ref{table:filters} (\texttt{results.json}: \texttt{filters}).
-Rollouts cut by the clearance check: No-Op 78\% / 85\%, CBF 0\% (the filter alone
-keeps every motion out of the buffer). Braking: 28\% / 14\%, not yet split into over-$v_{\max}$ vs.\ near
-obstacles.}
+% First pass (2026-12-10). Numbers: results.json (filters) and a side run of
+% evaluate.py (paired outcomes, braking causes).
+Table~\ref{table:filters} compares the two filters. Without the filter, the
+clearance check cuts 78\% of the rollouts from the current pose and 85\% of those
+on the approach problems: most motions the tree tries would enter the buffer.
+With the CBF filter, none do, so the tree's safety comes from the filter rather
+than from the check. On the current-pose problems both filters succeed in 98\% of
+the frames. On the approach problems the CBF raises the success rate from 91\% to
+98\%: it solves 30 problems the No-Op planner does not, and the No-Op planner
+solves none that the CBF does not. Every No-Op failure ran out of its 600
+iterations. A likely reason is that a cut rollout ends where the check stopped it,
+so near obstacles the No-Op tree grows in short pieces, while the filter turns
+the same rollout aside and lets it continue. The paths of the two planners have
+the same median lowest clearance (0.29 and 0.17\,m).
+
+The filter costs planning time, from 0.6 to 2.6\,ms and from 2.3 to 9.5\,ms
+median, since it solves a quadratic program at every rollout step. When tracking
+the path, it brakes 28\% of the commands from the current pose and 14\% on the
+approach problems, by a median of 0.22 and 0.17\,m/s. The person never walked
+faster than $v_{\max}$, so all of this braking comes from the clearance
+constraints, not from the speed limit.
 
 \begin{table*}[t]
   % Draft caption (2026-12-09); numbers from figures/results.json.
@@ -584,9 +629,18 @@ obstacles.}
 \end{table*}
 
 \subsection{Parameter sensitivity}
-\TODO{Fig.~\ref{fig:sweep} (\texttt{results.json}: \texttt{cbf\_sweep}):
-$\alpha$ trades braking against margin; longer $l$ lowers success; $\kappa$ has
-little effect.}
+% First pass (2026-12-10). Numbers: results.json (cbf_sweep). kappa was not swept.
+Fig.~\ref{fig:sweep} varies the look-ahead distance $l$ and the gain $\alpha$ on
+the approach problems. The look-ahead distance sets the success rate: it stays
+at 96--99\% up to $l=0.5$\,m and then falls, to about 80\% at $l=1.5$\,m, below
+the No-Op planner. A distant look-ahead point meets obstacles beside a turn
+before the robot does, so the filter blocks turns the Glide could make. The gain
+trades braking against margin: at $l=0.5$\,m, raising $\alpha$ from 0.5 to
+2\,s$^{-1}$ lowers the share of braked commands from 36\% to 3\%, but also the
+median lowest clearance on the path from 0.21 to 0.14\,m, and with
+$\alpha=2$\,s$^{-1}$ a few rollouts (under 1\%) are cut again. The defaults,
+$l=0.5$\,m and $\alpha=1$\,s$^{-1}$, keep the highest success rate while braking
+on 14\% of the commands.
 
 \begin{figure}[t]
   \centering
@@ -600,10 +654,25 @@ little effect.}
 \end{figure}
 
 \subsection{Limitations}\label{sec:limitations}
-\TODO{Stairs marked sittable (hallway bag, frame 149); goal validity is true by
-construction (no ground-truth seat labels); narrow turns / forward-only;
-the path follows the tree's rollouts (not smoothed, not optimal); seats beyond the 7\,m window; costmap from depth, not
-the robot's own; no closed-loop test on the robot.}
+% First pass (2026-12-10).
+\textit{Goals.} The planner trusts the affordance model. In the hallway recording
+the model marks a staircase as sittable (frame 149), and the planner plans to it
+as readily as to a chair. Without ground-truth seat labels, goal validity holds
+only by construction, and the experiments measure the planner, not whether the
+places it reaches can be sat on.
+
+\textit{Planning.} The tree is not optimal and its path is not smoothed, so paths
+are longer and less regular than a person's, and they change between frames
+because each frame is planned from scratch. Because the Glide moves forward only,
+the tree can fail to find a way through narrow turns (Fig.~\ref{fig:approach-fail}). Seats outside the 7\,m costmap window are not
+seen, and unknown cells count as free.
+
+\textit{Evaluation.} The costmaps are rebuilt from the recorded depth images rather
+than taken from the robot's navigation stack, and an approach problem uses the
+costmap of the later frame, so the planner knows from the start what the person
+only saw on the way. The planner never controlled the Glide: all results are open
+loop, and the timings come from parallel runs on a desktop CPU, not the robot's
+computer.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{CONCLUSIONS}\label{sec:conclusions}
