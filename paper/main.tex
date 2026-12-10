@@ -231,11 +231,14 @@ some $\alpha>0$, every state has an input with
   \dot h(x,u)={\nabla h(x)}^\top\bigl(f(x)+g(x)u\bigr)\ge-\alpha\,h(x)
   \label{eq:cbf}
 \end{equation}
-In general, $\alpha$ may be any extended class-$\mathcal K$ function; a
-constant gain suffices here. Any locally Lipschitz controller whose inputs
-satisfy~\eqref{eq:cbf} renders $\mathcal C$ forward invariant: a trajectory that
-starts in $\mathcal C$ stays in it. The condition is linear in $u$, so a quadratic
-program that minimally changes a nominal command subject to~\eqref{eq:cbf} makes
+Intuitively, $h$ measures how far the system is from being unsafe. The
+condition~\eqref{eq:cbf} lets $h$ decrease, but no faster than $\alpha h$, so the
+allowed rate of approach shrinks to zero as $h$ nears zero and $h$ never crosses
+it. A controller whose inputs always satisfy~\eqref{eq:cbf} (and that is locally
+Lipschitz, a mild smoothness condition) therefore keeps $\mathcal C$ \emph{forward
+invariant}, meaning a trajectory that starts in $\mathcal C$ stays in it. 
+The condition is linear in $u$, so a quadratic program that
+minimally changes a nominal command subject to~\eqref{eq:cbf} makes
 that command safe; this program is called a safety filter. If the filter is
 evaluated every $\Delta t$ and its output held in between, the condition holds only
 at the sampling instants.
@@ -328,8 +331,10 @@ point $q$ a distance $l$ ahead of the robot:
   \dot h_0 = v\,{\nabla d(p)}^\top\hat u, \qquad
   \dot h_l = v\,{\nabla d(q)}^\top\hat u + l\,\omega\,{\nabla d(q)}^\top\hat n. \label{eq:hdot}
 \end{gather}
-Turning moves $q$ sideways, so $\omega$ now enters through the second term of
-$\dot h_l$. Both conditions are linear in $u=(v,\omega)$. Given the nominal command
+In each rate, the first term is the change in clearance from moving forward. The
+second term of $\dot h_l$ appears because turning swings $q$ sideways, at speed
+$l\omega$ along the left normal $\hat n$. If $q$ is heading into a wall, turning
+moves it away from the wall, so the filter can steer instead of only braking. Both conditions are linear in $u=(v,\omega)$. Given the nominal command
 $(v_{\text{nom}},\omega_{\text{nom}})$, the filter returns the solution of
 \begin{equation}
   \begin{aligned}
@@ -359,9 +364,11 @@ for example when a recording starts inside the buffer, the constraints may confl
 the filter then returns the command that violates them least.
 
 \textit{Solution.} Problem~\eqref{eq:qp} has two variables and six linear
-constraints, so its optimum is either the nominal command, the projection of the
-nominal command onto one constraint line, or the intersection of two constraint
-lines. I enumerate these candidates and keep the feasible one with the lowest cost.
+constraints, so its feasible set is a convex polygon in the $(v,\omega)$ plane, and
+the filter returns the point of that polygon closest to the nominal command, in the
+weighted distance of the cost. That point is the nominal command itself if it is
+feasible, its projection onto one edge of the polygon, or a corner where two
+constraint lines meet. I enumerate these candidates and keep the feasible one with the lowest cost.
 This gives the exact optimum without an iterative solver or tolerances, cheaply
 enough to run at every step of every motion in the tree. The filter is applied with
 sample and hold at $\Delta t=0.1$\,s, so the continuous-time guarantee holds only
