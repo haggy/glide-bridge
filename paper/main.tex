@@ -432,6 +432,17 @@ filter~\eqref{eq:qp} once more before it is sent to the Glide.
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{EXPERIMENTS}\label{sec:experiments}
 
+\begin{figure*}[t]
+  \centering
+  \subfloat[Seed 0]{\includegraphics{fig_seeds_0}\label{fig:seeds-0}}\hfill
+  \subfloat[Seed 1]{\includegraphics{fig_seeds_1}\label{fig:seeds-1}}\hfill
+  \subfloat[Seed 2]{\includegraphics{fig_seeds_2}\label{fig:seeds-2}}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{The frame of Fig.~\ref{fig:pipeline} planned with three RRT seeds.
+  All three reach the goal region, after 7, 32 and 5 iterations, with paths of
+  2.6, 2.5 and 2.8\,m, but through different trees and paths.}\label{fig:seeds}
+\end{figure*}
+
 \subsection{Data and setup}\label{sec:setup}
 % First pass (2026-12-09). Sources: demos/cbf/export_frames.py,
 % src/nav/synthetic_costmap.py, src/planner_cbf/evaluate.py, results.json (frames_meta).
@@ -498,14 +509,16 @@ CPU (AMD Ryzen 7 3800X) with eight planning runs in parallel.
 
 \begin{table*}[t]
   % Draft caption (2026-12-09); numbers from figures/results.json.
-  \caption{Planning from the robot's current pose with the CBF filter, per
-  scene. Columns: frames whose costmap contains a goal region (Goal); the share
+  \caption{The planner with the CBF filter, per scene, planning from the robot's
+  current pose and on the approach problems (start 3\,s before the goal frame).
+  Columns: problems with a goal region (Count: frames for the current pose,
+  approach problems whose start is outside the goal region otherwise); the share
   of those in which the tree reached it (Success); median planning time (RRT);
   median path length and median lowest clearance along the path, over successful
   plans (Length, min~$h$); and the share of the tree's rollouts stopped by the
   clearance check (Cut).}\label{table:metrics}
   \centering
-  \input{\gen table_metrics}
+  \input{\gen table_scenes}
 \end{table*}
 
 \subsection{Planning from the current pose}
@@ -513,7 +526,7 @@ CPU (AMD Ryzen 7 3800X) with eight planning runs in parallel.
 % evaluate.py (failure causes, starts inside the goal region).
 Table~\ref{table:metrics} shows the planner with the CBF filter, started from the
 robot's pose at every frame. It reaches the goal region in 98\% of the 443 frames
-with a goal, with a median planning time of 2.6\,ms. These problems are easy: the
+with a goal, with a median planning time of 2.7\,ms. These problems are easy: the
 median path is 0.73\,m long, and in 109 of the frames the robot already stands
 inside the goal region.
 
@@ -527,17 +540,6 @@ Fig.~\ref{fig:sequence} follows the hallway recording frame by frame. The filter
 rarely changes the yaw rate. It mostly brakes, especially in the stretches
 between 55 and 90\,s where the path passes close to obstacles. The clearance at
 the robot stays positive throughout.
-
-\begin{figure*}[t]
-  \centering
-  \subfloat[Seed 0]{\includegraphics{fig_seeds_0}\label{fig:seeds-0}}\hfill
-  \subfloat[Seed 1]{\includegraphics{fig_seeds_1}\label{fig:seeds-1}}\hfill
-  \subfloat[Seed 2]{\includegraphics{fig_seeds_2}\label{fig:seeds-2}}
-  % Draft caption (2026-12-09); numbers from figures/results.json.
-  \caption{The frame of Fig.~\ref{fig:pipeline} planned with three RRT seeds.
-  All three reach the goal region, after 7, 32 and 5 iterations, with paths of
-  2.6, 2.5 and 2.8\,m, but through different trees and paths.}\label{fig:seeds}
-\end{figure*}
 
 \begin{figure}[t]
   \centering
@@ -554,7 +556,7 @@ the robot stays positive throughout.
 \subsection{Approach problems}
 % First pass (2026-12-10). Numbers: results.json (approach, lead_sweep).
 Starting 3\,s back makes the problems longer: the median path grows to 3.1\,m
-(Table~\ref{table:approach}), and the median planning time to 9.5\,ms. The
+(Table~\ref{table:metrics}), and the median planning time to 9.4\,ms. The
 success rate stays at 98\%, between 97\% and 100\% per scene.
 Fig.~\ref{fig:approach-ok} shows a solved problem. The planned path (5.4\,m) is
 about twice as long as the person's walk (2.6\,m): the walk ends where the
@@ -582,15 +584,6 @@ are not due to the seat being too close.
   and median path length against the lead time, per scene.}\label{fig:approach}
 \end{figure*}
 
-\begin{table*}[t]
-  % Draft caption (2026-12-09); numbers from figures/results.json.
-  \caption{Approach problems (start 3\,s before the goal frame) with the
-  CBF filter, per scene. Problems: approach problems whose start is outside the
-  goal region. Other columns as in Table~\ref{table:metrics}.}\label{table:approach}
-  \centering
-  \input{\gen table_approach}
-\end{table*}
-
 \subsection{CBF Ablation}
 % First pass (2026-12-10). Numbers: results.json (filters) and a side run of
 % evaluate.py (paired outcomes, braking causes).
@@ -607,7 +600,7 @@ so near obstacles the No-Op tree grows in short pieces, while the filter turns
 the same rollout aside and lets it continue. The paths of the two planners have
 the same median lowest clearance (0.29 and 0.17\,m).
 
-The filter costs planning time, from 0.6 to 2.6\,ms and from 2.3 to 9.5\,ms
+The filter costs planning time, from 0.6 to 2.7\,ms and from 2.6 to 9.4\,ms
 median, since it solves a quadratic program at every rollout step. When tracking
 the path, it brakes 28\% of the commands from the current pose and 14\% on the
 approach problems, by a median of 0.22 and 0.17\,m/s. The person never walked

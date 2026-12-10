@@ -52,8 +52,8 @@ EXPECTED: tuple[str, ...] = (
     "fig_pipeline_camera.pdf", "fig_pipeline_plan.pdf", "fig_pipeline_zoom.pdf",
     "fig_legend.pdf", "fig_seeds_0.pdf", "fig_seeds_1.pdf", "fig_seeds_2.pdf",
     "fig_sequence.pdf", "fig_approach_ok.pdf", "fig_approach_fail.pdf",
-    "fig_approach_lead.pdf", "fig_cbf_sweep.pdf", "table_metrics.tex", "metrics.csv",
-    "table_approach.tex", "approach.csv", "table_filters.tex", "filters.csv", "results.json")
+    "fig_approach_lead.pdf", "fig_cbf_sweep.pdf", "table_scenes.tex", "metrics.csv",
+    "approach.csv", "table_filters.tex", "filters.csv", "results.json")
 
 
 def members() -> list[tuple[Path, str]]:

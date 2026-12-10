@@ -28,8 +28,8 @@ in parallel). It writes to `figures/`:
 | `fig_sequence.pdf` | Yaw rate and speed (nominal and after the safety filter) and clearance over the hallway recording (the same one as all example figures) |
 | `fig_approach_ok.pdf`, `fig_approach_fail.pdf` | Two approach problems from the hallway recording (one solved, one not): the plan from where the robot was 3 s before the seat frame, and the robot's actual track over those 3 s (dashed, star = where it was at the seat frame) |
 | `fig_approach_lead.pdf` | Approach success rate and median path length vs how far back the start is (1-4 s), per scene |
-| `table_metrics.tex`, `metrics.csv` | Per-scene success rate, planning time, path length, clearance and the share of tree motions cut short by the clearance check, planning from the robot's current pose |
-| `table_approach.tex`, `approach.csv` | The same for approach problems (start 3 s earlier) |
+| `table_scenes.tex` | Per-scene success rate, planning time, path length, clearance and the share of tree motions cut short by the clearance check: one block planning from the robot's current pose, one for approach problems (start 3 s earlier) |
+| `metrics.csv`, `approach.csv` | The same numbers, one file per kind of problem |
 | `table_filters.tex`, `filters.csv` | No safety filter vs the CBF, all scenes together, for both kinds of problem, including how often the CBF braked |
 | `fig_cbf_sweep.pdf` | Approach success, the share of tree motions cut short by the clearance check, and braking vs the CBF's look-ahead distance, for three gains, with the no-filter baseline |
 | `results.json` | The numbers quoted in the text and captions |

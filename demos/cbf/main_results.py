@@ -26,9 +26,10 @@ Outputs in ``--out`` (default ``figures/`` next to ``data/``):
   :data:`APPROACH_LEAD_S` before the seat frame) from the hallway bag, one solved and one
   not, with the person's actual walk.
 - ``fig_approach_lead.pdf``: approach success rate and path length vs the lead time.
-- ``table_metrics.tex`` (booktabs) and ``metrics.csv``: per-scene success rate, planning
-  time, path length, clearance, clearance stops (plans from the current pose).
-- ``table_approach.tex`` and ``approach.csv``: the same for approach problems.
+- ``table_scenes.tex`` (booktabs): per-scene success rate, planning time, path length,
+  clearance and clearance stops, one block for plans from the current pose and one for
+  approach problems (one table in the paper instead of two).
+- ``metrics.csv``, ``approach.csv``: the same numbers, one file per kind of problem.
 - ``table_filters.tex`` and ``filters.csv``: No-Op vs CBF, all scenes pooled, for both
   kinds of problem (success, time, length, clearance, clearance stops, braking).
 - ``fig_cbf_sweep.pdf``: approach success, clearance stops and braking vs the CBF's
@@ -401,14 +402,11 @@ def _fmt(v: float, nd: int) -> str:
     return "--" if not math.isfinite(v) else f"{v:.{nd}f}"
 
 
-def table_metrics(per_bag: dict[str, list[FrameResult]], out: Path, tex: str = "table_metrics",
-                  csv_name: str = "metrics", count: str = "Frames"
-                  ) -> dict[str, dict[str, float]]:
-    """``<tex>.tex`` (booktabs) and ``<csv_name>.csv``; returns the summaries.
+def table_metrics(per_bag: dict[str, list[FrameResult]], out: Path,
+                  csv_name: str = "metrics") -> dict[str, dict[str, float]]:
+    """Per-scene summaries (plus ``"all"``), written to ``<csv_name>.csv``.
 
-    Columns: ``count`` (frames, or approach problems), with a goal, success rate, median
-    RRT time, median path length, median lowest clearance on the path, and the share of
-    tree rollouts the ``h`` check cut short (``clearance_stop_rate``).
+    The LaTeX table is :func:`table_scenes`, which stacks two of these.
     """
     sums = {b: summarize(r) for b, r in per_bag.items()}
     allr = [x for r in per_bag.values() for x in r]
@@ -419,19 +417,40 @@ def table_metrics(per_bag: dict[str, list[FrameResult]], out: Path, tex: str = "
         wr.writerow(["scene", *keys])
         for b, s in sums.items():
             wr.writerow([SCENES.get(b, b), *[s[k] for k in keys]])
-    lines = [r"\begin{tabular}{lrrrrrrr}", r"\toprule",
-             f"Scene & {count} & Goal & Success" r" & RRT (ms) & Length (m) & min $h$ (m) & Cut \\",
-             r"\midrule"]
-    for b, s in sums.items():
-        if b == "all":
-            lines.append(r"\midrule")
-        lines.append(f"{SCENES.get(b, 'All')} & {s['frames']} & {s['with_goal']} & "
-                     f"{_fmt(100 * s['success_rate'], 0)}\\% & {_fmt(s['rrt_ms_median'], 1)} & "
-                     f"{_fmt(s['length_m_median'], 2)} & {_fmt(s['min_h_median'], 2)} & "
-                     f"{_fmt(100 * s['clearance_stop_rate'], 1)}\\% \\\\")
-    lines += [r"\bottomrule", r"\end{tabular}"]
-    (out / f"{tex}.tex").write_text("\n".join(lines) + "\n")
     return sums
+
+
+def table_scenes(blocks: dict[str, dict[str, dict[str, float]]], out: Path) -> None:
+    """``table_scenes.tex`` (booktabs): one block of per-scene rows per kind of problem.
+
+    Parameters
+    ----------
+    blocks : dict
+        Block label (e.g. ``"Current pose"``) -> :func:`table_metrics` summaries.
+    out : Path
+        Output folder.
+
+    Notes
+    -----
+    Columns: problems with a goal region (``with_goal``: frames from the current pose,
+    approach problems otherwise), success rate, median RRT time, median path length,
+    median lowest clearance on the path, and the share of tree rollouts the ``h`` check
+    cut short (``clearance_stop_rate``).
+    """
+    lines = [r"\begin{tabular}{llrrrrrr}", r"\toprule",
+             r"Problems & Scene & Count & Success & RRT (ms) & Length (m) & min $h$ (m) & Cut \\"]
+    for label, sums in blocks.items():
+        lines.append(r"\midrule")
+        for k, (b, s) in enumerate(sums.items()):
+            if b == "all":
+                lines.append(r"\cmidrule(l){2-8}")
+            lines.append(f"{label if k == 0 else ''} & {SCENES.get(b, 'All')} & "
+                         f"{s['with_goal']} & {_fmt(100 * s['success_rate'], 0)}\\% & "
+                         f"{_fmt(s['rrt_ms_median'], 1)} & {_fmt(s['length_m_median'], 2)} & "
+                         f"{_fmt(s['min_h_median'], 2)} & "
+                         f"{_fmt(100 * s['clearance_stop_rate'], 1)}\\% \\\\")
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    (out / "table_scenes.tex").write_text("\n".join(lines) + "\n")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -501,7 +520,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # Approach problems: plan from the pose APPROACH_LEAD_S before each seat frame.
     appr = {b: res[("approach", args.filter, b, APPROACH_LEAD_S)] for b in bags}
-    asums = table_metrics(appr, args.out, "table_approach", "approach", "Problems")
+    asums = table_metrics(appr, args.out, "approach")
+    table_scenes({"Current pose": sums, f"Approach ({APPROACH_LEAD_S:g} s)": asums}, args.out)
     walked = [float(np.linalg.norm(fs.pose[r.index, :2] - fs.pose[r.start, :2]))
               for b, fs in sets.items() for r in appr[b]]
     results["approach"] = {"lead_s": APPROACH_LEAD_S,

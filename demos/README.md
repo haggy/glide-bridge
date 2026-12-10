@@ -674,9 +674,9 @@ small exported frames with numpy, matplotlib and OpenCV only:
    small heatmap image. It uses the README's best affordance model and the synthetic
    costmaps; rerun it when either changes.
 2. `uv run python demos/cbf/main_results.py`: writes vector PDFs at IEEE column/text width
-   (`fig_*.pdf`, one per `\subfloat` panel), `table_metrics.tex` / `metrics.csv`
-   (plans from the current pose), `table_approach.tex` / `approach.csv` (approach problems,
-   below), `table_filters.tex` / `filters.csv` (No-Op vs CBF) and `results.json` (numbers
+   (`fig_*.pdf`, one per `\subfloat` panel), `table_scenes.tex` (per scene,
+   one block for plans from the current pose and one for approach problems, below; CSVs
+   `metrics.csv` / `approach.csv`), `table_filters.tex` / `filters.csv` (No-Op vs CBF) and `results.json` (numbers
    for the text) to `figures/`. Figures and per-scene tables use the CBF (`--filter noop`
    for the baseline); `fig_cbf_sweep` sweeps its look-ahead and gain. Planning runs in
    parallel (`--jobs`, default half the CPU threads); it takes about 1.5 min.
