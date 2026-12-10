@@ -102,8 +102,12 @@ the robot alone can only be kept by braking, because its rate of change does not
 depend on the yaw rate. The point ahead brings steering in. The resulting safety
 filter is a quadratic program in the speed and the yaw rate; it lowers the
 person's speed only when steering is not enough, and it is always feasible on
-the safe set because stopping is always safe. The same filter shapes every edge
-of the tree and the command sent to the Glide.
+the safe set because stopping is considered to be safe under all conditions.%
+\footnote{It is noteworthy that ``safe under all conditions'' may need additional
+investigation as some locations may not be safe to stop (such as the middle of a
+crosswalk). This is left as a future enhancement to my initial CBF-RRT
+implementation.}
+The same filter shapes every edge of the tree and the command sent to the Glide.
 
 Rather than simulated rooms, I evaluate the planner on recordings from the Glide
 itself, pushed through a classroom, hallways and an atrium, and two lounges. The
@@ -178,10 +182,19 @@ forward simulation with every control passed through the CBF-QP.}
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{PROPOSED METHOD}\label{sec:method}
+% First pass (2026-12-09), taken from src/planner_cbf/ (safety.py, rrt.py, goals.py,
+% spline.py, pipeline.py) and src/model/bev.py. Every number here is a code default;
+% the paper's runs use them unchanged (results.json: rrt, limits, cbf).
 
-\TODO{One paragraph overview of the pipeline (Fig.~\ref{fig:pipeline}):
-camera $\to$ affordance heatmap $\to$ seat cells in the costmap $\to$ goal region
-$\to$ CBF-RRT $\to$ B-spline $\to$ filtered command.}
+Fig.~\ref{fig:pipeline} shows one planning step on a frame from the hallway
+recording. The affordance model turns the forward camera's color image into a
+sittability heatmap (Fig.~\ref{fig:pipeline-camera}). With the depth image, the
+heatmap is projected onto the floor and written into the Glide's local costmap as
+seat cells. From this costmap I compute a clearance field and a goal region, grow a
+CBF-RRT tree from the robot's pose until a branch reaches the goal region, smooth
+the branch into a spline, and compute the yaw rate that follows it
+(Fig.~\ref{fig:pipeline-plan}). The same safety filter is used twice: on every step
+of every motion in the tree, and on the command the Glide receives.
 
 \begin{figure*}[t]
   \centering
@@ -198,71 +211,152 @@ $\to$ CBF-RRT $\to$ B-spline $\to$ filtered command.}
 \end{figure*}
 
 \subsection{Goal region from the affordance map}\label{sec:goal}
-\TODO{Seat cells = heatmap cells marked by \texttt{bev2costmap}; goal region =
-free cells within 1.0\,m of a seat cell. Seats themselves are obstacles.
-Perception comes from the separate EC 518 model: cite/describe briefly.}
+% TODO(author): cite or briefly describe the EC 518 affordance model.
+The affordance model, trained in a separate project, assigns each pixel of the
+color image a sittability score in $[0,1]$. I lift every pixel to 3-D with the
+aligned depth image, fit the floor plane with RANSAC, and bin the points between
+$-0.1$ and $2$\,m above the floor into a bird's-eye-view grid of 5\,cm cells, the
+resolution of the costmap. Each cell keeps the highest score among its points. Cells
+scoring at least $0.6$ are moved with the robot's odometry pose into the costmap and
+marked as seat cells $\mathcal S$.
+
+The person wants to sit on the seat, not drive onto it, so seat cells are obstacles
+and the goal is the free space next to them. The goal region $\mathcal G$ is the set
+of free cells within a reach of 1\,m of a seat cell, measured as an 8-connected
+distance through any cells so that one can reach across the edge of a table, and
+with non-negative clearance~\eqref{eq:h0}. Any cell in $\mathcal G$ is an acceptable
+place to stop; the planner does not pick one. The heading at the goal is not
+constrained yet.
 
 \subsection{Clearance barrier}\label{sec:clearance}
-\TODO{Blocked cells (occupancy $\ge 99$, i.e.\ the costmap already inflated by the
-0.2\,m robot radius; compare with the measured 24\,cm width); unknown cells free;
-$d(p)$ = Euclidean distance transform, bilinear, central-difference gradient.}
+% Inflation: 0.15 m, per the dev log's "Footprint measurements and the safety radius"
+% (INFLATION_RADIUS cuts ROBOT_RADIUS off). The handle is NOT covered; see Limitations.
+The costmap marks a cell as blocked when its occupancy is at least 99 (lethal or
+inscribed) or when it is a seat cell. Unknown cells are treated as free, because the
+Glide's costmap leaves most of the space it has not seen as ``unknown''. The costmap is
+already inflated by 0.15\,m, so blocked cells are where the robot's \emph{centre}
+may not go. Let $d(p)$ be the distance from a point $p$ to the nearest blocked cell,
+computed once per costmap with an exact Euclidean distance transform, interpolated
+bilinearly, and differentiated by central differences. The clearance barrier is
 \begin{equation}
-  h_0(x) = d(p) - r_o, \qquad r_o = 0.05\,\text{m}
+  h_0(x) = d(p) - r_o, \qquad r_o = 0.05\,\text{m},
   \label{eq:h0}
 \end{equation}
+where the buffer $r_o$ adds to the inflation. With it, the robot centre stays at
+least $0.2$\,m from every obstacle, which covers the corners of the wheel base
+($0.153$\,m from the axle centre).
 
 \subsection{Look-ahead CBF safety filter}\label{sec:qp}
-\TODO{Why $h_0$ alone can only brake ($\dot h_0$ has no $\omega$); the
-look-ahead point $q=p+l\hat u$ brings steering in. The proposal planned a
-CBF robust to any walking speed: explain the change to braking (the Glide has brakes).}
+Along the model~\eqref{eq:model}, the clearance changes as
+$\dot h_0 = v\,{\nabla d(p)}^\top\hat u$. The yaw rate does not appear, so a filter
+built on $h_0$ alone can only slow the robot down as it approaches an obstacle; it
+can never steer it away. A person pushing the Glide toward a wall would be stopped
+rather than guided past it. To let the filter steer, I add a second barrier at a
+point $q$ a distance $l$ ahead of the robot:
 \begin{gather}
   h_l(x) = d(q) - r_o,\qquad q = p + l\,\hat u, \label{eq:hl}\\
   \dot h_0 = v\,{\nabla d(p)}^\top\hat u, \qquad
   \dot h_l = v\,{\nabla d(q)}^\top\hat u + l\,\omega\,{\nabla d(q)}^\top\hat n. \label{eq:hdot}
 \end{gather}
+Turning moves $q$ sideways, so $\omega$ now enters through the second term of
+$\dot h_l$. Both conditions are linear in $u=(v,\omega)$. Given the nominal command
+$(v_{\text{nom}},\omega_{\text{nom}})$, the filter returns the solution of
 \begin{equation}
   \begin{aligned}
     \min_{v,\omega}\quad & \frac{{(v-v_{\text{nom}})}^2}{v_{\max}^2}
       + \kappa\,\frac{{(\omega-\omega_{\text{nom}})}^2}{\omega_{\max}^2}\\
     \text{s.t.}\quad & \dot h_0 \ge -\alpha h_0,\qquad \dot h_l \ge -\alpha h_l,\\
-    & 0\le v\le\min(v_{\text{nom}},v_{\max}),\qquad |\omega|\le\omega_{\max}
+    & 0\le v\le\min(v_{\text{nom}},v_{\max}),\qquad |\omega|\le\omega_{\max}.
   \end{aligned}
   \label{eq:qp}
 \end{equation}
-\TODO{Feasibility: $(v,\omega)=(0,0)$ satisfies both constraints whenever
-$h_0,h_l\ge0$ $\Rightarrow$ feasible on the whole safe set. Two variables: exact
-solution by enumeration (nominal, projections, vertices), $\approx$52\,$\mu$s.
-Defaults $l=0.5$\,m, $\alpha=1$\,s$^{-1}$, $\kappa=0.25$ (chosen from
-Fig.~\ref{fig:sweep}). Sample-and-hold at $\Delta t=0.1$\,s.}
+The upper bound $v\le v_{\text{nom}}$ encodes that the Glide has brakes but no
+propulsion of its own: the filter may slow the person down but never speed them up.
+Normalizing each input by its limit makes the two costs comparable, and $\kappa<1$
+makes steering cheaper than braking, so the filter turns away from an obstacle when
+it can and brakes when turning is not enough. The safe set is
+$\{h_0\ge0\}\cap\{h_l\ge0\}$.
+
+% The proposal planned a CBF robust to any walking speed (input-to-state safety).
+\textit{Feasibility.} The proposal planned a filter that would remain safe for any
+walking speed, as an uncontrolled disturbance~\cite{kolathaya2019issf}. Because the
+Glide can brake, speed is instead an input that the filter may lower, which makes
+the problem much simpler. The command $(v,\omega)=(0,0)$ gives $\dot h_0=\dot h_l=0$
+and satisfies both constraints whenever $h_0,h_l\ge0$, and it lies inside the input
+bounds. Hence~\eqref{eq:qp} is feasible everywhere in the safe set, and the set is
+forward invariant in continuous time~\cite{ames2017control}. Outside the safe set,
+for example when a recording starts inside the buffer, the constraints may conflict;
+the filter then returns the command that violates them least.
+
+\textit{Solution.} Problem~\eqref{eq:qp} has two variables and six linear
+constraints, so its optimum is either the nominal command, the projection of the
+nominal command onto one constraint line, or the intersection of two constraint
+lines. I enumerate these candidates and keep the feasible one with the lowest cost.
+This gives the exact optimum without an iterative solver or tolerances, cheaply
+enough to run at every step of every motion in the tree. The filter is applied with
+sample and hold at $\Delta t=0.1$\,s, so the continuous-time guarantee holds only
+approximately between samples. I use $l=0.5$\,m, $\alpha=1$\,s$^{-1}$ and
+$\kappa=0.25$, chosen from the sweep in Section~\ref{sec:experiments}
+(Fig.~\ref{fig:sweep}).
 
 \subsection{CBF-RRT to the goal region}\label{sec:rrt}
-\TODO{Edges are 0.1\,s-step rollouts of~\eqref{eq:model} up to 1.6\,s with every
-command filtered by~\eqref{eq:qp}; stop when $v<0.05$\,m/s or $h$ would drop below
-$\min(0,h_{\text{start}})$; nearest node by distance $+$ 0.3\,m/rad of heading;
-goal bias 0.2, 600 iterations, 0.25\,s budget; stop at the first node in the goal
-region. Parameters: \texttt{results.json}: \texttt{rrt}.}
+The planner is CBF-RRT~\cite{yang2019cbfrrt} with the goal region as its target
+(Algorithm~\ref{algo:cbfrrt}). With probability $0.2$ it samples the centre of a
+random goal cell, otherwise a uniform point on the costmap. The node to extend is
+the one that minimizes the distance to the sample plus $0.3$\,m per radian of
+heading change needed to face it, which prefers nodes already pointing at the
+sample, since the Glide cannot turn in place.
+
+An edge is a rollout of the model~\eqref{eq:model} from that node toward the sample
+in steps of $\Delta t=0.1$\,s. At each step a proportional heading controller (gain
+$1.5$\,s$^{-1}$) gives $\omega_{\text{nom}}$, the nominal speed is the planning speed
+$v_{\text{plan}}=0.5$\,m/s, and the command applied is the filter's
+output~\eqref{eq:qp}. Every edge is therefore a motion that the filtered Glide would
+actually perform. A rollout ends after $1.6$\,s, within 0.1\,m of the sample, when
+the filter brakes below $0.05$\,m/s, or before a state that leaves the costmap or
+has $h_0<0$; edges shorter
+than $0.1$\,m are dropped. If the robot starts inside the buffer, the rollouts may
+instead not go below the start's clearance, so the tree can leave the buffer. The
+search stops at the first state that enters the goal region, after 600 iterations,
+or after a budget of 0.25\,s.
+
+With the CBF filter, the rollout's check on $h_0$ is a backstop for the
+sample-and-hold approximation. With no filter, it is the only thing that keeps the tree collision-free, which makes that baseline a standard
+kinodynamic RRT\@. CBF-RRT stops at the first solution and is not asymptotically
+optimal; rewiring as in LQR-CBF-RRT*~\cite{yang2023lqrcbfrrt} is left for future
+work.
 
 \begin{algorithm}[t]
   \begin{algorithmic}[1]
-    \Require Start $x_0$, field $d$, goal region $\mathcal G$, filter $F$~\eqref{eq:qp}
+    \Require Start $x_0$, clearance $d$, goal region $\mathcal G$, filter $F$~\eqref{eq:qp}
     \Ensure Branch from $x_0$ to $\mathcal G$, or failure
     \State $\mathcal T\gets\{x_0\}$
-    \For{$k\in\{1,\ldots,N\}$} \Comment{until the time budget}
-      \State Sample $s$ (from $\mathcal G$ with probability $0.2$)
-      \State $x_n\gets$ nearest node of $\mathcal T$ to $s$ (distance $+$ heading)
-      \State Roll out from $x_n$ toward $s$: $u\gets F(x,u_{\text{nom}})$ each $\Delta t$
-      \State Add the rollout's end state to $\mathcal T$
-      \If{it lies in $\mathcal G$} \Return its branch \EndIf
-    \EndFor
+    \While{fewer than $N$ iterations and within the time budget}
+      \State Sample $s$: a goal cell with probability $0.2$, else uniform
+      \State $x_n\gets\arg\min_{x\in\mathcal T}\ \lVert s-p\rVert + w_\theta\,|\Delta\theta|$
+      \State Roll out from $x_n$: $u\gets F(x,(v_{\text{plan}},\omega_{\text{nom}}))$ each $\Delta t$,
+        until a stop condition holds
+      \If{the rollout is at least $0.1$\,m long}
+        \State Cut it at its first state in $\mathcal G$ and add its end to $\mathcal T$
+        \If{that end lies in $\mathcal G$} \Return its branch \EndIf
+      \EndIf
+    \EndWhile
     \State \Return failure
   \end{algorithmic}
-  \caption{\protect\TODO{CBF-RRT to an affordance-defined goal region (check against \texttt{rrt.py}).}}\label{algo:cbfrrt}
+  \caption{CBF-RRT to an affordance-defined goal region}\label{algo:cbfrrt}
 \end{algorithm}
 
 \subsection{Path smoothing and tracking}\label{sec:spline}
-\TODO{Clamped cubic B-spline through the branch's nodes, resampled every 0.05\,m;
-lookahead pursuit (0.8\,m) gives $\omega_{\text{nom}}$; the command at the current
-pose also goes through~\eqref{eq:qp} with $v_{\text{nom}}$ = the person's speed.}
+The branch is a sequence of short arcs with corners between them. I smooth it with
+a clamped uniform cubic B-spline whose control points are the branch's nodes, so it
+starts at the robot and ends at the goal node, and resample it every 5\,cm. The
+spline cuts corners, so it is not guaranteed to be collision-free even when the
+tree is; I therefore evaluate $h_0$ along it and report how often it enters the
+buffer (Section~\ref{sec:experiments}). To follow the spline, the robot aims at the
+point $0.8$\,m further along it than the closest point, with a proportional yaw rate
+limited to $\omega_{\max}$. This command, with the person's current speed as
+$v_{\text{nom}}$, goes through the filter~\eqref{eq:qp} once more before it is sent
+to the Glide.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{EXPERIMENTS}\label{sec:experiments}
