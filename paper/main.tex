@@ -285,9 +285,9 @@ $\{h_0\ge0\}\cap\{h_l\ge0\}$.
 
 % The proposal planned a CBF robust to any walking speed (input-to-state safety).
 \textit{Feasibility.} The proposal planned a filter that would remain safe for any
-walking speed, as an uncontrolled disturbance~\cite{kolathaya2019issf}. Because the
-Glide can brake, speed is instead an input that the filter may lower, which makes
-the problem much simpler. The command $(v,\omega)=(0,0)$ gives $\dot h_0=\dot h_l=0$
+walking speed, as an uncontrolled disturbance~\cite{kolathaya2019issf}. I later discovered that the
+Glide can brake. Now speed is instead a ``negative speed'' that the filter can lower to slow or stop the user, 
+which makes the problem much simpler. The command $(v,\omega)=(0,0)$ gives $\dot h_0=\dot h_l=0$
 and satisfies both constraints whenever $h_0,h_l\ge0$, and it lies inside the input
 bounds. Hence~\eqref{eq:qp} is feasible everywhere in the safe set, and the set is
 forward invariant in continuous time~\cite{ames2017control}. Outside the safe set,
