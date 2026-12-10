@@ -569,7 +569,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[{safety.name}] approach ({APPROACH_LEAD_S:g} s lead): {a['with_goal']} problems, "
           f"success {100 * a['success_rate']:.0f}%, median path {a['length_m_median']:.2f} m, "
           f"{100 * a['clearance_stop_rate']:.1f}% of rollouts cut by the h check")
-    print(f"wrote {len(list(args.out.glob('*.pdf')))} PDFs + 3 tables, 3 CSVs, "
+    print(f"wrote {len(list(args.out.glob('*.pdf')))} PDFs, "
+          f"{len(list(args.out.glob('table_*.tex')))} tables, "
+          f"{len(list(args.out.glob('*.csv')))} CSVs, "
           f"results.json to {args.out} in {time.perf_counter() - t0:.0f} s")
     return 0
 

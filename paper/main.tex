@@ -75,18 +75,19 @@ short; with it, none do.
 
 People who are blind or have low vision travel with a cane, a guide dog, or,
 increasingly, a robotic aid. The Glide~\cite{glidance2026} (Fig.~\ref{fig:glide})
-is a wheeled guide that the user pushes like a walker: it carries cameras, finds
-obstacles, and steers its wheels to lead the person around them. A natural
-request to such a device is ``I need to sit'', and answering it means two things:
-finding somewhere to sit, which could be a chair, a bench or a low wall, and
+is a wheeled guide that the user pushes like a walker. It carries RGB-D cameras, finds
+obstacles, and steers to lead the person safely around the environment. 
+Locating places to rest when you are blind or highly visually-impaired can be very challenging.
+Fnding somewhere to rest generally requires two things:
+finding somewhere to sit, which could be a chair, a bench, or many other types of surfaces, and
 guiding the person there without hitting anything on the way.
 
-Both parts break assumptions that standard motion planners make. First, the goal
+The way users interact with the Glide break assumptions that standard motion planners make. First, the goal
 is not a known point. It comes from perception, as an affordance
 map~\cite{gibson1979ecological} that marks where in the scene sitting is
 possible, and any place next to a sittable surface is acceptable. Second, the
 robot does not set its own speed. The person pushes the Glide at whatever pace
-they choose; the robot only commands its yaw rate and can brake. It also drives
+they choose. The robot only controls its yaw rate and can apply brakes. It also drives
 at a limited rate (the user's speed) so it cannot turn itself on the spot to get
 out of a tight space. Sampling-based planners such as RRT~\cite{lavalle1998rrt}
 and RRT*~\cite{karaman2011sampling} need a goal point and assume the robot
@@ -112,8 +113,8 @@ The same filter shapes every edge of the tree and the command sent to the Glide.
 Rather than simulated rooms, I evaluate the planner on recordings from the Glide
 itself, pushed through a classroom, hallways and an atrium, and two lounges. The
 goals come from a sittability model run on the recorded camera images, so the
-evaluation includes the errors of real perception and real costmaps, such as a
-staircase marked as sittable. Each problem plans on the costmap of a frame with
+evaluation includes the errors of real perception and real costmaps. 
+Each problem plans on the costmap of a frame with
 a seat in it, from the pose the Glide had a few seconds earlier, and the path the
 person actually walked serves as a reference.
 
@@ -364,13 +365,11 @@ for example when a recording starts inside the buffer, the constraints may confl
 the filter then returns the command that violates them least.
 
 \textit{Solution.} Problem~\eqref{eq:qp} has two variables and six linear
-constraints, so its feasible set is a convex polygon in the $(v,\omega)$ plane, and
+constraints, so its feasible set is a polygon in the $(v,\omega)$ plane, and
 the filter returns the point of that polygon closest to the nominal command, in the
 weighted distance of the cost. That point is the nominal command itself if it is
 feasible, its projection onto one edge of the polygon, or a corner where two
-constraint lines meet. I enumerate these candidates and keep the feasible one with the lowest cost.
-This gives the exact optimum without an iterative solver or tolerances, cheaply
-enough to run at every step of every motion in the tree. The filter is applied with
+constraint lines meet. I keep the feasible one with the lowest cost. The filter is applied with
 sample and hold at $\Delta t=0.1$\,s, so the continuous-time guarantee holds only
 approximately between samples. I use $l=0.5$\,m, $\alpha=1$\,s$^{-1}$ and
 $\kappa=0.25$, chosen from the sweep in Section~\ref{sec:experiments}
