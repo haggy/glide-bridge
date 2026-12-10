@@ -264,11 +264,16 @@ of every motion in the tree, and on the command the Glide receives.
   \subfloat[]{\includegraphics{fig_pipeline_zoom}\label{fig:pipeline-zoom}}
 
   \includegraphics{fig_legend}
-  \caption{\protect\TODO{One frame end to end (hallway bag, frame 192,
-  \texttt{results.json}: \texttt{example}).
-  \protect\subref{fig:pipeline-camera} color image with affordance heatmap;
-  \protect\subref{fig:pipeline-plan} costmap with seat cells, goal region, $h=0$,
-  tree and path (the chosen branch); \protect\subref{fig:pipeline-zoom} zoom on the robot.}}\label{fig:pipeline}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{One planning step on the hallway recording (frame 192, armchairs in an
+  atrium): \protect\subref{fig:pipeline-camera} forward color image with the
+  predicted sittability heatmap; \protect\subref{fig:pipeline-plan} the local
+  costmap with the seat cells projected from the heatmap, the goal region within
+  1\,m of them, the boundary $h_0=0$ of the buffer around obstacles, the CBF-RRT
+  tree, and the path (the chosen branch, with its nodes) from the robot (circle;
+  the arrow is its heading) into the goal region. The blue dot is the tracking
+  look-ahead point; the tree needed 7 iterations, and the path is 2.6\,m long;
+  \protect\subref{fig:pipeline-zoom} the same plan, 2.5\,m around the robot.}\label{fig:pipeline}
 \end{figure*}
 
 \subsection{Goal region from the affordance map}\label{sec:goal}
@@ -439,7 +444,13 @@ count: the path is the branch, so it cannot enter the buffer), braking rate. Tim
 No-Op filter. Note the proposal's nearest-chair and RRT* baselines if not run.}
 
 \begin{table*}[t]
-  \caption{\protect\TODO{Planning from the current pose, CBF, per scene}}\label{table:metrics}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{Planning from the robot's current pose with the CBF filter, per
+  scene. Columns: frames whose costmap contains a goal region (Goal); the share
+  of those in which the tree reached it (Success); median planning time (RRT);
+  median path length and median lowest clearance along the path, over successful
+  plans (Length, min~$h$); and the share of the tree's rollouts stopped by the
+  clearance check (Cut).}\label{table:metrics}
   \centering
   \input{\gen table_metrics}
 \end{table*}
@@ -453,15 +464,22 @@ a whole bag over time (Fig.~\ref{fig:sequence}).}
   \subfloat[Seed 0]{\includegraphics{fig_seeds_0}\label{fig:seeds-0}}\hfill
   \subfloat[Seed 1]{\includegraphics{fig_seeds_1}\label{fig:seeds-1}}\hfill
   \subfloat[Seed 2]{\includegraphics{fig_seeds_2}\label{fig:seeds-2}}
-  \caption{\protect\TODO{The same frame planned with three RRT seeds
-  (\texttt{results.json}: \texttt{seeds}).}}\label{fig:seeds}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{The frame of Fig.~\ref{fig:pipeline} planned with three RRT seeds.
+  All three reach the goal region, after 7, 32 and 5 iterations, with paths of
+  2.6, 2.5 and 2.8\,m, but through different trees and paths.}\label{fig:seeds}
 \end{figure*}
 
 \begin{figure}[t]
   \centering
   \includegraphics{fig_sequence}
-  \caption{\protect\TODO{Hallway bag over time: yaw rate, speed (person vs.\ filtered,
-  $v_{\max}$ marked) and clearance $h$.}}\label{fig:sequence}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{The whole hallway recording, planned from the current pose at
+  every frame with the CBF filter. Top: yaw rate from path tracking (nominal) and
+  after the filter. Middle: the person's speed and the speed after the filter's
+  braking; the dashed line is $v_{\max}$. Bottom: clearance $h$ at the robot and
+  the lowest $h$ along the path. Gaps are frames without a goal region or a
+  path.}\label{fig:sequence}
 \end{figure}
 
 \subsection{Approach problems}
@@ -474,11 +492,23 @@ lead time. Table~\ref{table:approach} per scene.}
   \subfloat[Solved]{\includegraphics{fig_approach_ok}\label{fig:approach-ok}}\hfill
   \subfloat[Failed]{\includegraphics{fig_approach_fail}\label{fig:approach-fail}}\hfill
   \subfloat[Lead time]{\includegraphics{fig_approach_lead}\label{fig:approach-lead}}
-  \caption{\protect\TODO{Approach problems (\texttt{results.json}: \texttt{approach}).}}\label{fig:approach}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{Approach problems on the hallway recording: the costmap of a
+  frame with a seat in view, planned from the pose the Glide had 3\,s earlier. The
+  dashed line is the person's actual walk over those 3\,s, ending (star) where the
+  Glide was at the goal frame: \protect\subref{fig:approach-ok} solved (frames
+  183$\to$192), a 5.4\,m path to the armchairs of Fig.~\ref{fig:pipeline} found
+  in 9 iterations; \protect\subref{fig:approach-fail} failed (frames
+  158$\to$166), the goal region lies behind a narrow turn and the tree did not
+  reach it within 600 iterations; \protect\subref{fig:approach-lead} success rate
+  and median path length against the lead time, per scene.}\label{fig:approach}
 \end{figure*}
 
 \begin{table*}[t]
-  \caption{\protect\TODO{Approach problems (start 3\,s early), CBF, per scene}}\label{table:approach}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{Approach problems (start 3\,s before the goal frame) with the
+  CBF filter, per scene. Problems: approach problems whose start is outside the
+  goal region. Other columns as in Table~\ref{table:metrics}.}\label{table:approach}
   \centering
   \input{\gen table_approach}
 \end{table*}
@@ -490,7 +520,12 @@ keeps every motion out of the buffer). Braking: 28\% / 14\%, not yet split into 
 obstacles.}
 
 \begin{table*}[t]
-  \caption{\protect\TODO{No-Op vs.\ CBF, all scenes pooled}}\label{table:filters}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{The planner without a filter (No-Op) and with the CBF, all scenes
+  pooled, for both kinds of problem. Columns as in Table~\ref{table:metrics};
+  Braked: share of tracking commands that the filter slowed below the person's
+  speed. Without the filter, the clearance check stops most rollouts; with it,
+  none.}\label{table:filters}
   \centering
   \input{\gen table_filters}
 \end{table*}
@@ -503,8 +538,12 @@ little effect.}
 \begin{figure}[t]
   \centering
   \includegraphics{fig_cbf_sweep}
-  \caption{\protect\TODO{Approach success, rollouts cut by the clearance check and braking vs.\ look-ahead
-  $l$ for three $\alpha$, with the No-Op baseline.}}\label{fig:sweep}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{Sensitivity of the CBF filter on the approach problems, all scenes
+  pooled: success, share of rollouts cut by the clearance check, and share of
+  braked commands against the look-ahead distance $l$, for three gains $\alpha$
+  ($\kappa=0.25$). Dashed: the No-Op baseline. The defaults are $l=0.5$\,m and
+  $\alpha=1$\,s$^{-1}$.}\label{fig:sweep}
 \end{figure}
 
 \subsection{Limitations}
