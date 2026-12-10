@@ -443,6 +443,17 @@ filter~\eqref{eq:qp} once more before it is sent to the Glide.
   2.6, 2.5 and 2.8\,m, but through different trees and paths.}\label{fig:seeds}
 \end{figure*}
 
+\begin{figure}[t]
+  \centering
+  \includegraphics{fig_cbf_sweep}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{Sensitivity of the CBF filter on the approach problems, all scenes
+  pooled: success, share of rollouts cut by the clearance check, and share of
+  braked commands against the look-ahead distance $l$, for three gains $\alpha$
+  ($\kappa=0.25$). Dashed: the No-Op baseline. The defaults are $l=0.5$\,m and
+  $\alpha=1$\,s$^{-1}$.}\label{fig:sweep}
+\end{figure}
+
 \subsection{Data and setup}\label{sec:setup}
 % First pass (2026-12-09). Sources: demos/cbf/export_frames.py,
 % src/nav/synthetic_costmap.py, src/planner_cbf/evaluate.py, results.json (frames_meta).
@@ -631,17 +642,6 @@ median lowest clearance on the path from 0.21 to 0.14\,m, and with
 $\alpha=2$\,s$^{-1}$ a few rollouts (under 1\%) are cut again. The defaults,
 $l=0.5$\,m and $\alpha=1$\,s$^{-1}$, keep the highest success rate while braking
 on 14\% of the commands.
-
-\begin{figure}[t]
-  \centering
-  \includegraphics{fig_cbf_sweep}
-  % Draft caption (2026-12-09); numbers from figures/results.json.
-  \caption{Sensitivity of the CBF filter on the approach problems, all scenes
-  pooled: success, share of rollouts cut by the clearance check, and share of
-  braked commands against the look-ahead distance $l$, for three gains $\alpha$
-  ($\kappa=0.25$). Dashed: the No-Op baseline. The defaults are $l=0.5$\,m and
-  $\alpha=1$\,s$^{-1}$.}\label{fig:sweep}
-\end{figure}
 
 \subsection{Limitations}\label{sec:limitations}
 % First pass (2026-12-10).
