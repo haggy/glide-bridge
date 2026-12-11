@@ -7,6 +7,7 @@ hand-written.
 
 - [Best affordance model](#best-affordance-model): `demos/best_model.py`
 - [Rosbag descriptions](#rosbag-descriptions): `demos/bag_descriptions.py`
+- [CBF-RRT planner demos](#cbf-rrt-planner-demos-demoscbf): `demos/cbf/` (hand-written)
 
 <!-- best_model.py: begin -->
 ## Best affordance model
@@ -642,3 +643,57 @@ the **Scene** column, **RGB stream** and **Notes** lines are hand-written and ke
 | `/camera_up/depth/image_raw_rfps` | `sensor_msgs/msg/Image` | 90 | 41 |
 | **Total** | | 300 | 138 |
 <!-- bag_descriptions.py: end -->
+
+## CBF-RRT planner demos (`demos/cbf/`)
+
+The ME 570 planner (`src/planner_cbf/`): CBF-RRT to the affordance goal region (free
+space within `--reach` of the heatmap's hot costmap cells). The person pushes; the planner
+sets the yaw rate and may brake. Each tree edge is a rollout of the Glide model with the
+safety filter applied to `(v, omega)` at every step. The chosen branch's rollout is the
+path (no smoothing: a spline through the nodes cut corners into the buffer), and the
+command that tracks it (at the person's measured speed) goes through the filter again. Filters: `noop` (`NoOpFilter`, default: the tree is kept collision-free
+only by its own `h >= 0` check, plain kinodynamic RRT) and `cbf` (`LookaheadCBF`: a
+CBF-QP on the clearance at the robot and 0.5 m ahead that brakes and steers; pass
+`--filter cbf`, e.g. `VIEWER_ARGS="--filter cbf"`).
+
+- `./demos/cbf/stream_cbf.sh [BAG]`: replays a bag (synthetic costmap when
+  `data/synthetic/<bag>` exists) into `glide_bridge.ros.cbf_viewer`, a live figure with
+  camera + heatmap, the costmap with tree/path/`h = 0`, and the yaw rate
+  (nominal vs filtered) and clearance over time. Viewer options go in `VIEWER_ARGS`
+  (`--view 3`, `--reach 0.6`, `--record out.mp4`, `--headless --duration 60 --save out.png`).
+- `uv run python demos/cbf/cbf_snapshot.py [--seeds 6] [--save PNG]`: the same planner and
+  drawing on dev sample 1, no ROS.
+
+### Paper figures and the code ZIP
+
+Every figure and table in the ME 570 paper comes from `main_results.py`, which runs from
+small exported frames with numpy, matplotlib and OpenCV only:
+
+1. `uv run python demos/cbf/export_frames.py`: bags -> `data/cbf_frames/<bag>/`. For
+   every 2nd up frame it saves the costmap with seat cells, pose, walking speed and a
+   small heatmap image. It uses the README's best affordance model and the synthetic
+   costmaps; rerun it when either changes.
+2. `uv run python demos/cbf/main_results.py`: writes vector PDFs at IEEE column/text width
+   (`fig_*.pdf`, one per `\subfloat` panel), `table_scenes.tex` (per scene,
+   one block for plans from the current pose and one for approach problems, below; CSVs
+   `metrics.csv` / `approach.csv`), `table_filters.tex` / `filters.csv` (No-Op vs CBF) and `results.json` (numbers
+   for the text) to `figures/`. Figures and per-scene tables use the CBF (`--filter noop`
+   for the baseline); `fig_cbf_sweep` sweeps its look-ahead and gain. Planning runs in
+   parallel (`--jobs`, default half the CPU threads); it takes about 1.5 min.
+
+   *Approach problems*: by the time a seat is in the costmap the person is usually within
+   about 1 m of it, so plans from the current pose are short (median 0.6 m). An approach
+   problem plans on that frame's costmap from the pose the robot had 3 s earlier
+   (`evaluate.approach_problems`; the costmap is a 7 m window, so the start must lie inside
+   it). That gives 2-5 m paths (median 3.2 m) with the person's actual track as a
+   reference. `fig_approach_lead` is the lead-time sweep (1-4 s).
+
+   All example figures (pipeline, seeds, sequence, approaches) use one scene, the hallway /
+   atrium / cafe bag `rosbag2_alpha_033_2026-11-25_23-26-22`; the tables cover all four.
+   The example frames are pinned in `main_results.py` (`EXAMPLE_FRAME` = 192, atrium
+   armchairs). Check the camera image before re-picking: the automatic pick chose frame
+   149, where the model marks a staircase as sittable.
+3. `uv run python demos/cbf/make_submission.py`: builds `dist/me570_code.zip`
+   (`main_results.py` + `readme.md` at the root, per the guidelines). It then extracts the
+   ZIP into a fresh venv with only its `requirements.txt` and runs it there.
+

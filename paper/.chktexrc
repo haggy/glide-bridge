@@ -1,0 +1,9 @@
+# chktex settings for the paper (read from this folder). Commands below are complete on
+# their own, so a following space is not a mistake (warning 1): algpseudocode keywords
+# and the ieeeconf class switches.
+Silent
+{
+    \State \Require \Ensure \Return \EndFor \EndIf \EndWhile \Else
+    \IEEEoverridecommandlockouts \overrideIEEEmargins
+    \maketitle \centering \hfill \protect \TODO
+}

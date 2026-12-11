@@ -162,6 +162,38 @@ Details: README "Keyboard steering test" / "Differential steering", and the docs
 - Frames: the README says the costmap's `global_frame` is `map`; the bags' costmap
   messages say `odom`. Check before a planner combines costmap cells with `/odom` poses.
 
+## ME 570 paper (CBF-RRT planner, `src/planner_cbf/`)
+
+Second course project on the same platform: "Where Can I Sit? Safe Path Planning to
+Affordance-Defined Goals" (proposal: Google Doc `1SpTPbOpHBfCVYwiT-REY7M3zPRX3QFQECOPXVWw4V7g`).
+It runs on real Glide data instead of the proposal's simulated rooms. The final submission
+is a 6-8 page two-column paper in the course's IEEE template (`ieeeconf`), plus a ZIP
+whose `main_results.py` regenerates **all** figures and whose `readme.md` says how to run
+it (dependencies included). Details: "Paper figures and the code ZIP" in `demos/README.md`.
+
+- Every paper figure/table is produced by `demos/cbf/main_results.py`. Don't make paper
+  figures any other way; add a function there instead. Build and test the ZIP with
+  `demos/cbf/make_submission.py`, which runs it in a clean venv.
+- `src/planner_cbf/` and `main_results.py` must import only numpy, matplotlib, OpenCV and
+  `src/nav/navfn.py`: no torch, ROS, mcap or `src.model`. Perception runs once, on our side,
+  in `demos/cbf/export_frames.py`. The ROS live figure is `glide_bridge/ros/cbf_viewer.py`.
+- Figures are made at final size with `src/planner_cbf/paper_style.py` (3.5 in column /
+  7.16 in text, 8 pt serif, vector PDF, TrueType fonts), one PDF per `\subfloat` panel.
+- Keep results reproducible: fixed RRT seeds, and pin `EXAMPLE_FRAME` (and `APPROACH_OK` /
+  `APPROACH_FAIL`) in `main_results.py` once the text refers to a frame.
+- The paper's LaTeX is `paper/main.tex` (course template, see `paper/README.md`). It reads
+  generated figures and tables from `../figures/`; never copy them into `paper/`.
+- Paper prose is the user's: the course allows LLM help only sparingly. Supply figures,
+  numbers (`results.json`) and method details; don't draft paper text unless asked.
+- Safety filters take and return a Twist `(v, omega)`: `NoOpFilter` (`"noop"`, baseline)
+  and `LookaheadCBF` (`"cbf"`: CBF-QP on clearance at the robot and `l` m ahead; brakes and
+  steers; design in the `safety.py` docstring). New filters register in `safety.FILTERS`.
+  The Glide has brakes, so the filter may lower `v` but never raise it. Paper figures use
+  `cbf` with its defaults (`l` = 0.5 m, `alpha` = 1/s, `kappa` = 0.25, chosen from the
+  sweep in `fig_cbf_sweep`); `noop` is the comparison baseline. The costmap is
+  assumed already inflated by the Glide's outer radius (user to verify), so `r_o` = the
+  `margin` buffer only.
+
 ## ROS conventions
 
 - Camera topics are the **robot's own names** from `PRESETS["glide"]` in

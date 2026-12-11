@@ -14,3 +14,21 @@ data/
 
 # Model weights
 *.pt
+
+# ME 570 paper: built code ZIP and generated figures (demos/cbf/make_submission.py, main_results.py)
+dist/
+/figures/
+
+# ME 570 paper: LaTeX build files (paper/)
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/*.synctex.gz
+paper/*.fdb_latexmk
+paper/*.fls
+paper/main.pdf
+paper/main_final.pdf
+paper/*.upa
+paper/*.upb

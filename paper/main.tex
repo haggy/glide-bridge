@@ -1,0 +1,705 @@
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% ME 570 final paper: "Where Can I Sit?"  Skeleton on the course template
+% (20xx-confName-shortDescription.zip, ieeeconf). See paper/README.md.
+%
+% Prose is the author's. The \TODO{} notes say what each part should contain and
+% where its material is; delete them as sections get written. Equations and the
+% algorithm below are taken from the code (src/planner_cbf/safety.py, rrt.py):
+% check them against your own derivation before keeping them.
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\documentclass[letterpaper, 10 pt, conference]{ieeeconf}
+
+\IEEEoverridecommandlockouts  % needed for \thanks
+\overrideIEEEmargins          % needed to meet printer requirements
+
+\input{preamble/common}
+% Review version (line numbers, "For Review Only", author hidden) unless \finalversion
+% is defined; the named final PDF is built with paper/build_final.sh (-> main_final.pdf).
+\ifdefined\finalversion\else
+\input{preamble/reviewDraft}       % <--- drafts: review version (line numbers).
+\fi
+% \input{preamble/reviewDraftClean} % <--- if commenting the line above gives errors, uncomment this for one compile
+
+% Generated figures and tables: main_results.py writes them to the repo's figures/.
+% On Overleaf, upload them into this project's figures/ folder and set \gen to figures/
+% (\gen is only used for the tables; \graphicspath already looks in both places).
+\newcommand{\gen}{../figures/}
+\graphicspath{{../figures/}{figures/}}
+
+\title{\LARGE \bf
+Where Can I Sit? Safe Path Planning to Affordance-Defined Goals\\
+for a Human-Propelled Guide Robot
+}
+
+\author{Dave Hagman%
+\thanks{Dave Hagman is with Boston University, Boston, MA 02215, USA.}%
+}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+\pagestyle{empty}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% Numbers quoted below come from figures/results.json (filters, frames_meta).
+% Re-check them if the planner changes (e.g. the proposed handle constraint).
+\begin{abstract}
+People who are blind or have low vision now have robotic alternatives to a cane
+or a guide dog. The Glide is a robotic guide that the user pushes forward and it steers around
+obstacles. A task that is especially difficult for visually-impaired people is finding places to rest.
+To assist users with this, the Glide must find somewhere to sit and guide the user there without collisions. 
+Standard motion planners assume the goal is a single known point and that the
+robot controls its own speed. That is not the case here.
+
+The goal comes from perception: an affordance map, estimated from the robot's
+camera, of where sitting is possible. Instead of a point it is a region next to any sittable
+surface. The robot's speed is determined by the user. The Glide can only steer
+and brake, and has a limited turn rate.
+
+I combine a sampling-based planner with control barrier functions (CBF-RRT). The
+goal region is read from the affordance heatmap projected into the robot's local
+costmap. Every command and motion in the tree passes through
+a CBF safety filter that keeps clearance both at the robot and at a point ahead
+of it so it can steer as well as brake. Because stopping never reduces the clearance
+to an obstacle, it is always considered feasible.
+
+I evaluate the planner on real recordings from the Glide in four indoor scenes,
+with goals from a trained affordance model. On 392 approach problems, each
+started from where the Glide was three seconds earlier, the safety filter raises
+planning success
+from 91\% to 98\%, while braking on 14\% of the commands. Without the filter, 85\%
+of the planner's simulated motions would enter the obstacle buffer and must be cut
+short; with it, none do.
+\end{abstract}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{INTRODUCTION}\label{sec:intro}
+
+People who are blind or have low vision travel with a cane, a guide dog, or,
+increasingly, a robotic aid. The Glide~\cite{glidance2026} (Fig.~\ref{fig:glide})
+is a wheeled guide that the user pushes like a walker. It carries RGB-D cameras, finds
+obstacles, and steers to lead the person safely around the environment. 
+Locating places to rest when you are blind or highly visually-impaired can be very challenging.
+Fnding somewhere to rest generally requires two things:
+finding somewhere to sit, which could be a chair, a bench, or many other types of surfaces, and
+guiding the person there without hitting anything on the way.
+
+The way users interact with the Glide break assumptions that standard motion planners make. First, the goal
+is not a known point. It comes from perception, as an affordance
+map~\cite{gibson1979ecological} that marks where in the scene sitting is
+possible, and any place next to a sittable surface is acceptable. Second, the
+robot does not set its own speed. The person pushes the Glide at whatever pace
+they choose. The robot only controls its yaw rate and can apply brakes. It also drives
+at a limited rate (the user's speed) so it cannot turn itself on the spot to get
+out of a tight space. Sampling-based planners such as RRT~\cite{lavalle1998rrt}
+and RRT*~\cite{karaman2011sampling} need a goal point and assume the robot
+controls its motion, and so does CBF-RRT~\cite{yang2019cbfrrt}, which uses
+control barrier functions (CBFs)~\cite{ames2017control,ames2019cbf} to make every
+branch of the tree safe by construction.
+
+This paper adapts CBF-RRT to these conditions. The goal region is read directly
+from the affordance heatmap after it is projected into the robot's local costmap
+(Fig.~\ref{fig:pipeline}). Safety is a CBF on the clearance to obstacles, taken
+both at the robot and at a point a short distance ahead of it. The clearance at
+the robot alone can only be kept by braking, because its rate of change does not
+depend on the yaw rate. The point ahead brings steering in. The resulting safety
+filter is a quadratic program in the speed and the yaw rate; it lowers the
+person's speed only when steering is not enough, and it is always feasible on
+the safe set because stopping is considered to be safe under all conditions.%
+\footnote{It is noteworthy that ``safe under all conditions'' may need additional
+investigation as some locations may not be safe to stop (such as the middle of a
+crosswalk). This is left as a future enhancement to my initial CBF-RRT
+implementation.}
+The same filter shapes every edge of the tree and the command sent to the Glide.
+
+Rather than simulated rooms, I evaluate the planner on recordings from the Glide
+itself, pushed through a classroom, hallways and an atrium, and two lounges. The
+goals come from a sittability model run on the recorded camera images, so the
+evaluation includes the errors of real perception and real costmaps. 
+Each problem plans on the costmap of a frame with
+a seat in it, from the pose the Glide had a few seconds earlier, and the path the
+person actually walked serves as a reference.
+
+The contributions of this paper are:
+\begin{itemize}
+\item a planner whose goal is a region defined by a perceived affordance, read
+  directly from the robot's costmap, rather than a labeled object or a point;
+\item a CBF safety filter for a person-propelled platform that keeps clearance at
+  the robot and ahead of it, chooses between steering and braking, is feasible
+  everywhere in the safe set, and has a closed-form solution, so it is cheap
+  enough to run at every tree extension;
+\item an evaluation on 940 frames and 392 approach problems from real Glide
+  recordings in four indoor scenes, which shows that the filter raises planning
+  success from 91\% to 98\% compared with the same planner without it.
+\end{itemize}
+
+Section~\ref{sec:related} reviews related work and Section~\ref{sec:prelim}
+introduces the Glide model and CBFs. Section~\ref{sec:method} describes the goal
+region, the safety filter and the planner, and Section~\ref{sec:experiments}
+evaluates them. Section~\ref{sec:conclusions} concludes.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{RELATED WORK}\label{sec:related}
+
+% First pass (2026-12-09), adapted from the proposal's Related Work and updated
+% for what was built (braking instead of a robust CBF; no learned planner).
+\textit{Sampling-based planning.} RRT~\cite{lavalle1998rrt} grows a tree of
+random collision-free motions from the start until a branch reaches the goal, and
+RRT*~\cite{karaman2011sampling} rewires the tree so that the path converges to the
+shortest one. Both are usually stated for a goal point or a small ball around it,
+and both assume that the robot controls its own motion. I keep the tree, but the
+goal is a region read from perception, and each branch is a simulated motion of a
+robot whose speed is set by a person.
+
+\textit{Control barrier functions.} A control barrier function (CBF) keeps a system
+inside a safe set by constraining its input at every instant, and the constraint is
+usually enforced by a quadratic program that minimally changes a nominal
+command~\cite{ames2017control,ames2019cbf}. CBF-RRT~\cite{yang2019cbfrrt} passes
+every control of every tree extension through such a program, so the branches are
+safe by construction, and LQR-CBF-RRT*~\cite{yang2023lqrcbfrrt} adds LQR steering
+and rewiring for asymptotic optimality. Both assume that the robot sets all of its
+inputs. Input-to-state safety~\cite{kolathaya2019issf} instead treats inputs the
+controller cannot choose, such as the walking speed, as disturbances; braking makes
+this unnecessary here (Section~\ref{sec:qp}).
+
+\textit{Affordances.} An affordance is what an environment offers an agent, such as
+a surface that can be sat on or walked on~\cite{gibson1979ecological}. Networks such
+as AffordanceNet~\cite{do2018affordancenet} detect affordances in images, mostly for
+robot grasping. These works stop at perception. Here, the affordance map defines
+the planner's goal.
+
+\textit{Learned planners.} Recent work uses diffusion models to propose whole paths
+or samples for a planner~\cite{carvalho2024mpd,hassidof2025ditree}. They can be fast,
+but they need large training sets and give no safety guarantee on their own. They
+were a stretch goal of the proposal and are not used here; a learned sampler could
+replace the uniform sampling of Section~\ref{sec:rrt}, with the CBF filter still
+guaranteeing safety.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{PRELIMINARIES}\label{sec:prelim}
+
+\subsection{Notation}
+% First pass (2026-12-09). Symbols match src/planner_cbf/ (glide_model.py, safety.py).
+The state of the Glide is $x=(p,\theta)\in\real{2}\times S^1$: the position
+$p$ of the axle centre in the odometry frame of the costmap and the heading $\theta$,
+counterclockwise from the $x$ axis. The input is $u=(v,\omega)$, the forward speed
+and the yaw rate (positive to the left). I write $\hat u=(\cos\theta,\sin\theta)$
+for the unit heading and $\hat n=(-\sin\theta,\cos\theta)$ for the unit normal to
+its left, $\nabla d$ for the gradient of a scalar field $d$ on the plane, and
+$\lVert\cdot\rVert$ for the Euclidean norm. Lengths are in meters, times in
+seconds and angles in radians.
+
+\subsection{Glide model}\label{sec:model}
+The Glide (Fig.~\ref{fig:glide}) has two wheels on a common axis, each driven by
+its own motor, and a handle that the person holds. The person pushes; the Glide steers by driving its wheels
+differentially, and it can brake. Its drive also offers a small forward assist,
+which I do not use: the planner never pulls the person along. I model it as a unicycle whose speed is chosen by the person and only
+limited by the planner:
+\begin{equation}
+  \begin{gathered}
+    \dot p = v\,\hat u, \qquad \dot\theta = \omega,\\
+    0\le v\le \min(v_{\text{nom}}, v_{\max}),\qquad |\omega|\le\omega_{\max}
+  \end{gathered}
+  \label{eq:model}
+\end{equation}
+where $v_{\text{nom}}$ is the speed at which the person pushes. The planner commands
+$\omega$ and may lower $v$ below $v_{\text{nom}}$ by braking. The yaw-rate limit
+$\omega_{\max}=0.6$\,rad/s is that of the Glide's differential steering mode, and
+$v_{\max}=1.2$\,m/s, a brisk walking pace, is the highest speed the safety condition
+must hold for. To simulate motions in the planner, the person's speed is replaced by
+a planning speed $v_{\text{plan}}=0.5$\,m/s, which gives a minimum turning radius of
+$v_{\text{plan}}/\omega_{\max}\approx0.83$\,m. The model cannot reverse itself 
+and cannot turn in place. For constant $(v,\omega)$ over a
+step $\Delta t$, the model~\eqref{eq:model} is integrated exactly as an arc of radius
+$v/\omega$.
+
+\begin{figure}[t]
+  \centering
+  % Hand-made photos (paper/figures/glide_*.jpg, cropped from the HEIC originals in
+  % the Drive folder, metadata stripped); not generated by main_results.py.
+  \subfloat[Front]{\includegraphics[height=2.2in]{glide_front}\label{fig:glide-front}}\hspace{0.15in}
+  \subfloat[Side]{\includegraphics[height=2.2in]{glide_side}\label{fig:glide-side}}
+  \caption{The Glide. Measured: wheel-to-wheel width 24\,cm, wheel diameter
+  19\,cm, front of the body to the handle 68\,cm, forward camera 50.5\,cm behind
+  the front.}\label{fig:glide}
+\end{figure}
+
+\subsection{Control barrier functions}\label{sec:cbf}
+Consider a control-affine system $\dot x=f(x)+g(x)u$ with inputs in a set
+$\mathcal U$; the model~\eqref{eq:model} is one, with $f=0$. Let
+$h$ be a continuously differentiable function and $\mathcal C=\{x: h(x)\ge0\}$ the
+safe set. The function $h$ is a CBF~\cite{ames2017control,ames2019cbf} if, for
+some $\alpha>0$, every state has an input with
+\begin{equation}
+  \dot h(x,u)={\nabla h(x)}^\top\bigl(f(x)+g(x)u\bigr)\ge-\alpha\,h(x)
+  \label{eq:cbf}
+\end{equation}
+Intuitively, $h$ measures how far the system is from being unsafe. The
+condition~\eqref{eq:cbf} lets $h$ decrease, but no faster than $\alpha h$, so the
+allowed rate of approach shrinks to zero as $h$ nears zero and $h$ never crosses
+it. A controller whose inputs always satisfy~\eqref{eq:cbf} (and that is locally
+Lipschitz, a mild smoothness condition) therefore keeps $\mathcal C$ \emph{forward
+invariant}, meaning a trajectory that starts in $\mathcal C$ stays in it. 
+The condition is linear in $u$, so a quadratic program that
+minimally changes a nominal command subject to~\eqref{eq:cbf} makes
+that command safe; this program is called a safety filter. If the filter is
+evaluated every $\Delta t$ and its output held in between, the condition holds only
+at the sampling instants.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{PROPOSED METHOD}\label{sec:method}
+% First pass (2026-12-09), taken from src/planner_cbf/ (safety.py, rrt.py, goals.py,
+% tracking.py, pipeline.py) and src/model/bev.py. Every number here is a code default;
+% the paper's runs use them unchanged (results.json: rrt, limits, cbf).
+
+Fig.~\ref{fig:pipeline} shows one planning step on a frame from the hallway
+recording. The affordance model turns the forward camera's color image into a
+sittability heatmap (Fig.~\ref{fig:pipeline-camera}). With the depth image, the
+heatmap is projected onto the floor and written into the Glide's local costmap as
+seat cells. From this costmap I compute a clearance field and a goal region, grow a
+CBF-RRT tree from the robot's pose until a branch reaches the goal region, and
+compute the yaw rate that follows that branch
+(Fig.~\ref{fig:pipeline-plan}). The same safety filter is used twice: on every step
+of every motion in the tree, and on the command the Glide receives.
+
+\begin{figure*}[t]
+  \centering
+  \subfloat[]{\includegraphics{fig_pipeline_camera}\label{fig:pipeline-camera}}\hfill
+  \subfloat[]{\includegraphics{fig_pipeline_plan}\label{fig:pipeline-plan}}\hfill
+  \subfloat[]{\includegraphics{fig_pipeline_zoom}\label{fig:pipeline-zoom}}
+
+  \includegraphics{fig_legend}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{One planning step on the hallway recording (frame 192, armchairs in an
+  atrium): \protect\subref{fig:pipeline-camera} forward color image with the
+  predicted sittability heatmap; \protect\subref{fig:pipeline-plan} the local
+  costmap with the seat cells projected from the heatmap, the goal region within
+  1\,m of them, the boundary $h_0=0$ of the buffer around obstacles, the CBF-RRT
+  tree, and the path (the chosen branch, with its nodes) from the robot (circle;
+  the arrow is its heading) into the goal region. The blue dot is the tracking
+  look-ahead point; the tree needed 7 iterations, and the path is 2.6\,m long;
+  \protect\subref{fig:pipeline-zoom} the same plan, 2.5\,m around the robot.}\label{fig:pipeline}
+\end{figure*}
+
+\subsection{Goal region from the affordance map}\label{sec:goal}
+% TODO(author): cite or briefly describe the EC 518 affordance model.
+The affordance model, trained in a separate project, assigns each pixel of the
+color image a sittability score in $[0,1]$. I lift every pixel to 3-D with the
+aligned depth image, fit the floor plane with RANSAC, and bin the points between
+$-0.1$ and $2$\,m above the floor into a bird's-eye-view grid of 5\,cm cells, the
+resolution of the costmap. Each cell keeps the highest score among its points. Cells
+scoring at least $0.6$ are moved with the robot's odometry pose into the costmap and
+marked as seat cells $\mathcal S$.
+
+The person wants to sit on the seat, not drive onto it, so seat cells are obstacles
+and the goal is the free space next to them. The goal region $\mathcal G$ is the set
+of free cells within a reach of 1\,m of a seat cell, measured as an 8-connected
+distance through any cells so that one can reach across the edge of a table, and
+with non-negative clearance~\eqref{eq:h0}. Any cell in $\mathcal G$ is an acceptable
+place to stop; the planner does not pick one. The heading at the goal is not
+constrained yet.
+
+\subsection{Clearance barrier}\label{sec:clearance}
+% Inflation: 0.15 m, per the dev log's "Footprint measurements and the safety radius"
+% (INFLATION_RADIUS cuts ROBOT_RADIUS off). The handle is NOT covered; see Limitations.
+The costmap marks a cell as blocked when its occupancy is at least 99 (lethal or
+inscribed) or when it is a seat cell. Unknown cells are treated as free, because the
+Glide's costmap leaves most of the space it has not seen as ``unknown''. The costmap is
+already inflated by 0.15\,m, so blocked cells are where the robot's \emph{centre}
+may not go. Let $d(p)$ be the distance from a point $p$ to the nearest non-free cell.
+It is computed once per costmap using OpenCV's distance transform which eliminated 
+the need to search for the nearest obstacle on every RRT step. The position on the 
+costmap grid does not map smoothly to the actual user's path. I use bilinear interpolation to 
+compute a smooth $(x,y)$ value which is a blend of the 4 coordinates around a grid cell.
+Lastly, since the lookahead and constraints both need $\Delta d$ I compute and cache the
+gradients once per costmap update and then use those for each RRT step.
+The clearance barrier is
+\begin{equation}
+  h_0(x) = d(p) - r_o, \qquad r_o = 0.05\,\text{m},
+  \label{eq:h0}
+\end{equation}
+where the buffer $r_o$ adds to the inflation. With it, the robot centre stays at
+least $0.2$\,m from every obstacle, which covers the corners of the wheel base
+($0.153$\,m from the axle centre).
+
+\subsection{Look-ahead CBF safety filter}\label{sec:qp}
+Along the model~\eqref{eq:model}, the clearance changes as
+$\dot h_0 = v\,{\nabla d(p)}^\top\hat u$. The yaw rate does not appear, so a filter
+built on $h_0$ alone can only slow the robot down as it approaches an obstacle; it
+can never steer it away. A person pushing the Glide toward a wall would be stopped
+rather than guided past it. To let the filter steer, I add a second barrier at a
+point $q$ a distance $l$ ahead of the robot:
+\begin{gather}
+  h_l(x) = d(q) - r_o,\qquad q = p + l\,\hat u, \label{eq:hl}\\
+  \dot h_0 = v\,{\nabla d(p)}^\top\hat u, \qquad
+  \dot h_l = v\,{\nabla d(q)}^\top\hat u + l\,\omega\,{\nabla d(q)}^\top\hat n. \label{eq:hdot}
+\end{gather}
+In each rate, the first term is the change in clearance from moving forward. The
+second term of $\dot h_l$ appears because turning swings $q$ sideways, at speed
+$l\omega$ along the left normal $\hat n$. If $q$ is heading into a wall, turning
+moves it away from the wall, so the filter can steer instead of only braking. Both conditions are linear in $u=(v,\omega)$. Given the nominal command
+$(v_{\text{nom}},\omega_{\text{nom}})$, the filter returns the solution of
+\begin{equation}
+  \begin{aligned}
+    \min_{v,\omega}\quad & \frac{{(v-v_{\text{nom}})}^2}{v_{\max}^2}
+      + \kappa\,\frac{{(\omega-\omega_{\text{nom}})}^2}{\omega_{\max}^2}\\
+    \text{s.t.}\quad & \dot h_0 \ge -\alpha h_0,\qquad \dot h_l \ge -\alpha h_l,\\
+    & 0\le v\le\min(v_{\text{nom}},v_{\max}),\qquad |\omega|\le\omega_{\max}.
+  \end{aligned}
+  \label{eq:qp}
+\end{equation}
+The upper bound $v\le v_{\text{nom}}$ encodes that the Glide has brakes but no
+propulsion of its own: the filter may slow the person down but never speed them up.
+Normalizing each input by its limit makes the two costs comparable, and $\kappa<1$
+makes steering cheaper than braking, so the filter turns away from an obstacle when
+it can and brakes when turning is not enough. The safe set is
+$\{h_0\ge0\}\cap\{h_l\ge0\}$.
+
+% The proposal planned a CBF robust to any walking speed (input-to-state safety).
+\textit{Feasibility.} The proposal planned a filter that would remain safe for any
+walking speed, as an uncontrolled disturbance~\cite{kolathaya2019issf}. I later discovered that the
+Glide can brake. Now speed is instead a scalar value that the filter can lower to slow or stop the user, 
+which makes the problem much simpler. The command $(v,\omega)=(0,0)$ gives $\dot h_0=\dot h_l=0$
+and satisfies both constraints whenever $h_0,h_l\ge0$, and it lies inside the input
+bounds. Hence~\eqref{eq:qp} is feasible everywhere in the safe set, and the set is
+forward invariant in continuous time~\cite{ames2017control}. Outside the safe set,
+for example when a recording starts inside the buffer, the constraints may conflict;
+the filter then returns the command that violates them least.
+
+\textit{Solution.} Problem~\eqref{eq:qp} has two variables and six linear
+constraints, so its feasible set is a polygon in the $(v,\omega)$ plane, and
+the filter returns the point of that polygon closest to the nominal command, in the
+weighted distance of the cost. That point is the nominal command itself if it is
+feasible, its projection onto one edge of the polygon, or a corner where two
+constraint lines meet. I keep the feasible one with the lowest cost. The filter is applied with
+sample and hold at $\Delta t=0.1$\,s, so the continuous-time guarantee holds only
+approximately between samples. I use $l=0.5$\,m, $\alpha=1$\,s$^{-1}$ and
+$\kappa=0.25$, chosen from the sweep in Section~\ref{sec:experiments}
+(Fig.~\ref{fig:sweep}).
+
+\subsection{CBF-RRT to the goal region}\label{sec:rrt}
+The planner is CBF-RRT~\cite{yang2019cbfrrt} with the goal region as its target
+(Algorithm~\ref{algo:cbfrrt}). Like RRT~\cite{lavalle1998rrt}, it grows a tree by
+sampling a point and extending the nearest node toward it, but instead of steering
+and then checking the motion for collisions, it simulates the closed loop with every
+control passed through the safety filter, so each edge is safe by construction. With probability $0.2$ it samples the centre of a
+random goal cell, otherwise a uniform point on the costmap. The node to extend is
+the one that minimizes the distance to the sample plus $0.3$\,m per radian of
+heading change needed to face it, which prefers nodes already pointing at the
+sample, since the Glide cannot turn in place.
+
+An edge is a rollout of the model~\eqref{eq:model} from that node toward the sample
+in steps of $\Delta t=0.1$\,s. At each step a proportional heading controller (gain
+$1.5$\,s$^{-1}$) gives $\omega_{\text{nom}}$, the nominal speed is the planning speed
+$v_{\text{plan}}=0.5$\,m/s, and the command applied is the filter's
+output~\eqref{eq:qp}. Every edge is therefore a motion that the filtered Glide would
+actually perform. A rollout ends after $1.6$\,s, within 0.1\,m of the sample, when
+the filter brakes below $0.05$\,m/s, or before a state that leaves the costmap or
+has $h_0<0$; edges shorter
+than $0.1$\,m are dropped. If the robot starts inside the buffer, the rollouts may
+instead not go below the start's clearance, so the tree can leave the buffer. The
+search stops at the first state that enters the goal region, after 600 iterations,
+or after a budget of 0.25\,s.
+
+With the CBF filter, the rollout's check on $h_0$ is a backstop for the
+sample-and-hold approximation. With no filter, it is the only thing that keeps the tree collision-free, which makes that baseline a standard
+RRT\@. I count how often this check cuts a rollout short: it measures how
+much of the tree's safety comes from the filter itself rather than from the check
+(Section~\ref{sec:experiments}). CBF-RRT stops at the first solution and is not asymptotically
+optimal; rewiring as in LQR-CBF-RRT*~\cite{yang2023lqrcbfrrt} is left for future
+work.
+
+\begin{algorithm}[t]
+  \begin{algorithmic}[1]
+    \Require Start $x_0$, clearance $d$, goal region $\mathcal G$, filter $F$~\eqref{eq:qp}
+    \Ensure Branch from $x_0$ to $\mathcal G$, or failure
+    \State $\mathcal T\gets\{x_0\}$
+    \While{fewer than $N$ iterations and within the time budget}
+      \State Sample $s$: a goal cell with probability $0.2$, else uniform
+      \State $x_n\gets\arg\min_{x\in\mathcal T}\ \lVert s-p\rVert + w_\theta\,|\Delta\theta|$
+      \State Roll out from $x_n$: $u\gets F(x,(v_{\text{plan}},\omega_{\text{nom}}))$ each $\Delta t$,
+        until a stop condition holds
+      \If{the rollout is at least $0.1$\,m long}
+        \State Cut it at its first state in $\mathcal G$ and add its end to $\mathcal T$
+        \If{that end lies in $\mathcal G$} \Return its branch \EndIf
+      \EndIf
+    \EndWhile
+    \State \Return failure
+  \end{algorithmic}
+  \caption{CBF-RRT to an affordance-defined goal region}\label{algo:cbfrrt}
+\end{algorithm}
+
+\subsection{Path tracking}\label{sec:tracking}
+The path is the chosen branch: the states of its rollouts, one every
+$\Delta t$, about 5\,cm apart at the planning speed. I do not try to smooth it. 
+To follow the path, the robot aims at the point $0.8$\,m further along it 
+than the closest point, with a yaw rate limited to $\omega_{\max}$. 
+This command, with the person's current speed as $v_{\text{nom}}$, goes through the 
+filter~\eqref{eq:qp} once more before it is sent to the Glide.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{EXPERIMENTS}\label{sec:experiments}
+
+\begin{figure*}[t]
+  \centering
+  \subfloat[Seed 0]{\includegraphics{fig_seeds_0}\label{fig:seeds-0}}\hfill
+  \subfloat[Seed 1]{\includegraphics{fig_seeds_1}\label{fig:seeds-1}}\hfill
+  \subfloat[Seed 2]{\includegraphics{fig_seeds_2}\label{fig:seeds-2}}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{The frame of Fig.~\ref{fig:pipeline} planned with three RRT seeds.
+  All three reach the goal region, after 7, 32 and 5 iterations, with paths of
+  2.6, 2.5 and 2.8\,m, but through different trees and paths.}\label{fig:seeds}
+\end{figure*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics{fig_cbf_sweep}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{Sensitivity of the CBF filter on the approach problems, all scenes
+  pooled: success, share of rollouts cut by the clearance check, and share of
+  braked commands against the look-ahead distance $l$, for three gains $\alpha$
+  ($\kappa=0.25$). Dashed: the No-Op baseline. The defaults are $l=0.5$\,m and
+  $\alpha=1$\,s$^{-1}$.}\label{fig:sweep}
+\end{figure}
+
+\subsection{Data and setup}\label{sec:setup}
+% First pass (2026-12-09). Sources: demos/cbf/export_frames.py,
+% src/nav/synthetic_costmap.py, src/planner_cbf/evaluate.py, results.json (frames_meta).
+\textit{Recordings.} I use four recordings of a Glide prototype pushed by a
+person through indoor spaces in November 2026: a classroom, a route
+through hallways, an atrium and a cafe, a lounge and cafe by day, and an atrium
+lounge at night (Table~\ref{table:metrics}). Together they last about 6 minutes,
+at a median walking speed of 0.7 to 0.8\,m/s. The Glide's wheels were not
+commanded during the recordings. The planner runs offline on every second frame
+of the forward RGB-D camera, about three frames per second, which gives 940
+frames.
+
+\textit{Planner inputs.} Perception runs once per frame, before planning: the
+affordance model (checkpoint fixed for all experiments) produces the heatmap, which
+is projected into the costmap as described in Section~\ref{sec:goal}. The Glide's
+own recorded costmaps leave most cells unknown, so I rebuild the local costmap from
+the forward depth images and odometry with the robot's navigation settings: a
+7\,m$\times$7\,m window centred on the robot, 5\,cm cells, obstacles marked up to
+3.4\,m away and cleared along the camera rays, and the inflation of
+Section~\ref{sec:clearance}. Obstacles are points between a height threshold and
+1.5\,m above the fitted floor, plus drop-offs below it. The pose comes from the
+odometry at the depth image's timestamp. The walking speed, which is the nominal
+speed of the tracking command, is computed from the displacement of the odometry
+pose over $\pm0.25$\,s, because the velocity reported in the odometry messages does
+not match the motion of the pose.
+
+\textit{Planning problems.} I evaluate two kinds of problem. In the first, the
+planner starts from the robot's pose at each frame, as it would when running live.
+Only the 443 frames whose costmap contains a goal region count. Because a seat
+usually enters the costmap only when the person is already near it, these paths are
+short. In the second, the \emph{approach problems}, the planner uses the costmap of
+a frame with a seat in view but starts from the pose the Glide had 3\,s
+($\pm0.5$\,s) earlier, as if the seat had been seen from there. The person's actual
+walk between the two poses serves as a reference. I drop problems whose start is
+within 0.3\,m of the edge of the costmap window or already inside the goal region,
+which leaves 392 problems, with a median distance of 2.1\,m between the start and
+the robot's position at the goal frame.
+
+\textit{Metrics.} The proposal planned to measure success rate, planning time, path
+length, collisions, and whether the path ends at a sittable place. I report the
+success rate (the share of problems with a goal region in which the tree reached
+it), the median planning time, and the median path length and lowest clearance
+$h_0$ along the path over successful plans. The proposal's collision count no longer
+applies: the path is the tree's branch, every state of which passed the clearance
+check, so it never enters the buffer. Instead I report the share of rollouts
+that the clearance check cut short, which measures how much of the tree's safety
+comes from the filter rather than from the check. I also report how often the
+filter brakes the tracking command below the person's speed. Goal validity holds
+by construction, since the path ends in the goal region; whether the goal is really
+a place to sit depends on the affordance model, which I discuss in
+Section~\ref{sec:limitations}.
+
+\textit{Baseline and implementation.} The baseline is the same planner with a
+No-Op filter, which passes the nominal command through with the yaw rate clipped to
+$\omega_{\max}$. Its tree is then kept clear of obstacles only by the rollout's
+clearance check, which makes it a standard RRT\@. The proposal's other
+baselines (the nearest object labeled as a chair, a fixed-speed safety rule, and
+RRT*) were designed for simulated rooms with labeled furniture and are not
+evaluated here as implementation on the real platform was prioritized. 
+The planner is written in Python with NumPy and OpenCV\@. All runs use
+the parameters of Section~\ref{sec:method} and a fixed random seed, so the results
+are reproducible except for the timings. Planning times were measured on a desktop
+CPU (AMD Ryzen 7 3800X) with eight planning runs in parallel.
+
+\begin{table*}[t]
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{The planner with the CBF filter, per scene, planning from the robot's
+  current pose and on the approach problems (start 3\,s before the goal frame).
+  Columns: problems with a goal region (Count: frames for the current pose,
+  approach problems whose start is outside the goal region otherwise); the share
+  of those in which the tree reached it (Success); median planning time (RRT);
+  median path length and median lowest clearance along the path, over successful
+  plans (Length, min~$h$); and the share of the tree's rollouts stopped by the
+  clearance check (Cut).}\label{table:metrics}
+  \centering
+  \input{\gen table_scenes}
+\end{table*}
+
+\subsection{Planning from the current pose}
+% First pass (2026-12-10). Numbers: results.json (metrics, seeds) and a side run of
+% evaluate.py (failure causes, starts inside the goal region).
+Table~\ref{table:metrics} shows the planner with the CBF filter, started from the
+robot's pose at every frame. It reaches the goal region in 98\% of the 443 frames
+with a goal, with a median planning time of 2.7\,ms. These problems are easy: the
+median path is 0.73\,m long, and in 109 of the frames the robot already stands
+inside the goal region.
+
+The tree is random, so the path depends on the seed. Fig.~\ref{fig:seeds} plans
+the frame of Fig.~\ref{fig:pipeline} with three seeds: each reaches the armchairs,
+but after 7 to 32 iterations and along paths between 2.5 and 2.8\,m long. Because
+each frame is planned from scratch, the path can change from one frame to the
+next even when the scene does not.
+
+Fig.~\ref{fig:sequence} follows the hallway recording frame by frame. The filter
+rarely changes the yaw rate. It mostly brakes, especially in the stretches
+between 55 and 90\,s where the path passes close to obstacles. The clearance at
+the robot stays positive throughout.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics{fig_sequence}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{The whole hallway recording, planned from the current pose at
+  every frame with the CBF filter. Top: yaw rate from path tracking (nominal) and
+  after the filter. Middle: the person's speed and the speed after the filter's
+  braking; the dashed line is $v_{\max}$. Bottom: clearance $h$ at the robot and
+  the lowest $h$ along the path. Gaps are frames without a goal region or a
+  path.}\label{fig:sequence}
+\end{figure}
+
+\subsection{Approach problems}
+% First pass (2026-12-10). Numbers: results.json (approach, lead_sweep).
+Starting 3\,s back makes the problems longer: the median path grows to 3.1\,m
+(Table~\ref{table:metrics}), and the median planning time to 9.4\,ms. The
+success rate stays at 98\%, between 97\% and 100\% per scene.
+Fig.~\ref{fig:approach-ok} shows a solved problem. The planned path (5.4\,m) is
+about twice as long as the person's walk (2.6\,m): the walk ends where the
+person stood at the goal frame, while the path continues to the armchairs. Fig.~\ref{fig:approach-fail} shows a
+failure: the goal region is behind a narrow turn that the Glide could not make within 600 iterations.
+Fig.~\ref{fig:approach-lead} varies the lead time from 1 to 4\,s. The median
+path grows from 1.3--2.1\,m to 3.2--4.1\,m, while the success rate stays between
+94\% and 100\% per scene with no consistent trend. This shows that the limitations on the planner
+are not due to the seat being too close.
+
+\begin{figure*}[t]
+  \centering
+  \subfloat[Solved]{\includegraphics{fig_approach_ok}\label{fig:approach-ok}}\hfill
+  \subfloat[Failed]{\includegraphics{fig_approach_fail}\label{fig:approach-fail}}\hfill
+  \subfloat[Lead time]{\includegraphics{fig_approach_lead}\label{fig:approach-lead}}
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{Approach problems on the hallway recording: the costmap of a
+  frame with a seat in view, planned from the pose the Glide had 3\,s earlier. The
+  dashed line is the person's actual walk over those 3\,s, ending (star) where the
+  Glide was at the goal frame: \protect\subref{fig:approach-ok} solved (frames
+  183$\to$192), a 5.4\,m path to the armchairs of Fig.~\ref{fig:pipeline} found
+  in 9 iterations; \protect\subref{fig:approach-fail} failed (frames
+  158$\to$166), the goal region lies behind a narrow turn and the tree did not
+  reach it within 600 iterations; \protect\subref{fig:approach-lead} success rate
+  and median path length against the lead time, per scene.}\label{fig:approach}
+\end{figure*}
+
+\subsection{CBF Ablation}
+% First pass (2026-12-10). Numbers: results.json (filters) and a side run of
+% evaluate.py (paired outcomes, braking causes).
+Table~\ref{table:filters} compares the two filters. Without the filter, the
+clearance check cuts 78\% of the rollouts from the current pose and 85\% of those
+on the approach problems: most motions the tree tries would enter the buffer.
+With the CBF filter, none do, so the tree's safety comes from the filter rather
+than from the check. On the current-pose problems both filters succeed in 98\% of
+the frames. On the approach problems the CBF raises the success rate from 91\% to
+98\%: it solves 30 problems the No-Op planner does not, and the No-Op planner
+solves none that the CBF does not. Every No-Op failure ran out of its 600
+iterations. A likely reason is that a cut rollout ends where the check stopped it,
+so near obstacles the No-Op tree grows in short pieces, while the filter turns
+the same rollout aside and lets it continue. The paths of the two planners have
+the same median lowest clearance (0.29 and 0.17\,m).
+
+The filter costs planning time, from 0.6 to 2.7\,ms and from 2.6 to 9.4\,ms
+median, since it solves a quadratic program at every rollout step. When tracking
+the path, it brakes 28\% of the commands from the current pose and 14\% on the
+approach problems, by a median of 0.22 and 0.17\,m/s. The person never walked
+faster than $v_{\max}$, so all of this braking comes from the clearance
+constraints, not from the speed limit.
+
+\begin{table*}[t]
+  % Draft caption (2026-12-09); numbers from figures/results.json.
+  \caption{The planner without a filter (No-Op) and with the CBF, all scenes
+  pooled, for both kinds of problem. Columns as in Table~\ref{table:metrics};
+  Braked: share of tracking commands that the filter slowed below the person's
+  speed. Without the filter, the clearance check stops most rollouts; with it,
+  none.}\label{table:filters}
+  \centering
+  \input{\gen table_filters}
+\end{table*}
+
+\subsection{Parameter sensitivity}
+% First pass (2026-12-10). Numbers: results.json (cbf_sweep). kappa was not swept.
+Fig.~\ref{fig:sweep} varies the look-ahead distance $l$ and the gain $\alpha$ on
+the approach problems. The look-ahead distance has a large impact on the success rate.
+It stays at 96--99\% up to $l=0.5$\,m and then falls, to about 80\% at $l=1.5$\,m, below
+the No-Op planner. A distant look-ahead point sees obstacles meeting a turn
+before the robot does, so the filter blocks turns the Glide could have actually made. 
+The gain trades braking against margin: at $l=0.5$\,m, raising $\alpha$ from 0.5 to
+2\,s$^{-1}$ lowers the ratio of braked commands from 36\% to 3\%, but also the
+median lowest clearance on the path from 0.21 to 0.14\,m, and with
+$\alpha=2$\,s$^{-1}$ a few rollouts (under 1\%) are cut again. The defaults,
+$l=0.5$\,m and $\alpha=1$\,s$^{-1}$, keep the highest success rate while braking
+on 14\% of the commands.
+
+\subsection{Limitations}\label{sec:limitations}
+% First pass (2026-12-10).
+\textit{Goals.} The planner trusts the affordance model. In the hallway recording,
+the model marks a staircase as sittable (frame 149), and the planner plans to it.
+This may be valid in many cases, especially if the user prioritizes sitting wherever possible. 
+The experiments measure the planner, not whether the places it reaches can or should be sat on.
+
+\textit{Planning.} The tree is not optimal and its path is not smoothed, so paths
+are longer and less regular than a person's, and they change between frames
+because each frame is planned from scratch. Because the planner considers only forward 
+motion at the planning speed, it cannot plan the reversing manoeuvres a person would 
+use to get through a narrow turn, and the tree can fail there (Fig.~\ref{fig:approach-fail}).
+
+\textit{Evaluation.} The costmaps are rebuilt from the recorded depth images rather
+than taken from the robot's navigation stack, and an approach problem uses the
+costmap of the later frame, so the planner knows from the start what the person
+only saw on the way. The planner never controlled the Glide: all results are open
+loop, and the timings come from parallel runs on a desktop CPU, not the robot's
+computer.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{CONCLUSIONS}\label{sec:conclusions}
+% First pass (2026-12-10).
+The experiments show that the CBF filter matters less for the final path than for
+how the tree grows. CBF ablation showed that the paths keep the same clearance. What
+changed is that the filter steers a motion around an obstacle instead of letting
+the clearance check cut it short, so the tree reaches goal regions that the unfiltered
+planner runs out of iterations on. The look-ahead point is what lets the filter
+steer, but its distance must stay short. Beyond about 0.5\,m it blocks turns the
+Glide could make and success falls below that of the unfiltered planner. Finally,
+reading the goal from an affordance map makes the planner only as reliable as the
+map.
+
+Future work starts with a closed-loop test on the Glide, with the planner's yaw
+rate actually steering the user based on the plan. The comparison should include the proposal's
+nearest-chair and RRT* baselines, a goal that also constrains the final heading,
+reversing manoeuvres for narrow turns, and a tree kept between frames instead of
+rebuilt at every frame. The assumption that stopping is always safe also needs
+study for a person walking in public spaces.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% \section*{ACKNOWLEDGMENT}
+% \TODO{Optional: e.g.\ lab members / the Glidance platform.}
+
+\addtolength{\textheight}{-0cm}  % balance the last page's columns by hand at the end
+
+\bibliographystyle{biblio/ieee}
+\bibliography{biblio/IEEEFull,biblio/IEEEConfFull,biblio/OtherFull,biblio/refs}
+
+\end{document}
