@@ -299,11 +299,15 @@ on the robot.
 
 \begin{figure*}[t]
   \centering
-  % Generated or hand-drawn (TikZ): the full pipeline, offline and online halves.
-  \figorbox{fig_pipeline}{\textwidth}{1.6in}
-  \caption{\TODO{Pipeline. Offline: Glide recordings, VLM gate and grounding, SAM
-  masks, YOLO cross-check, peaked targets, training. Online: frame, heatmap, BEV
-  goal cells, navigation function, steering command.}}\label{fig:pipeline}
+  \includegraphics{fig_pipeline}
+  \caption{Pipeline. Offline (top), one training frame: the vision-language model is
+  confident a seat is in view ($p_\text{sit}\ge0.3$), grounding gives a box and a seat point per object, SAM turns them
+  into masks, boxes that fail the detector cross-check are left out of the loss
+  (none here), and the masks become the peaked target $S$ that trains the head,
+  together with ADE-Affordance. On the Glide (bottom), the frame of
+  Fig.~\ref{fig:teaser}: the model's heatmap is projected onto the floor with the
+  depth image, and the navigation function to the goal region gives the yaw-rate
+  command. Blue: trained.}\label{fig:pipeline}
 \end{figure*}
 
 \subsection{Problem statement}\label{sec:problem}
@@ -438,10 +442,10 @@ recipe has already moved to the labeling step.
 
 \begin{figure}[t]
   \centering
-  % Hand-drawn (TikZ in this file, or figures/fig_arch.pdf).
-  \figorbox{fig_arch}{\columnwidth}{1.3in}
-  \caption{\TODO{AffordGlide: frozen YOLO26n backbone and the trained heatmap
-  head.}}\label{fig:arch}
+  \includegraphics{fig_arch}
+  \caption{AffordGlide. The frozen YOLO26n gives three feature maps (channels and
+  size for the padded $384\times640$ input); the trained head (blue) fuses them at
+  stride 8 and predicts the heatmap $\hat S$, upsampled to the input size.}\label{fig:arch}
 \end{figure}
 
 \subsection{Public data: ADE-Affordance with a seat filter}\label{sec:ade}

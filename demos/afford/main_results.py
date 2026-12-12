@@ -16,6 +16,11 @@ Outputs in ``--out`` (default ``figures_afford/``):
 - ``fig_teaser_camera.pdf``, ``fig_teaser_bev.pdf``, ``fig_teaser_goal.pdf``: Fig. 2, one
   held-out frame through the pipeline (camera + heatmap, bird's-eye view of the heat,
   costmap with seat cells, goal region and the navigation-function path).
+- ``fig_pipeline.pdf``: Fig. 3, the offline half (one training frame, :data:`LABEL_EXAMPLE`,
+  through gate, grounding, SAM, cross-check, target, training) and the online half (the
+  teaser frame through the model, BEV, goal region and path, command).
+- ``fig_arch.pdf``: Fig. 4, AffordGlide (frozen YOLO26n, trained head, parameter count
+  read from :data:`CKPT`).
 - ``results.json``: the numbers the captions quote, by figure.
 
 Inputs:
@@ -54,7 +59,8 @@ from matplotlib.patches import Patch, Rectangle  # noqa: E402
 
 ROOT: Path = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from src.model.bev import CAM_IN_BASE, CELL, HEAT_PLACEHOLDER_VAL, XLIM, YLIM  # noqa: E402
+from src.model.bev import (CAM_IN_BASE, CELL, HEAT_PLACEHOLDER_VAL, XLIM, YLIM,  # noqa: E402
+                           UpFrame)
 from src.nav.navfn import cost_to_goal, gradient, seat_goals, steer, step_costs, trace  # noqa: E402
 from src.planner_cbf import paper_style  # noqa: E402
 from src.planner_cbf.plot import GOAL_RGB, ROBOT_COLOR, SEAT_RGB, costmap_rgb  # noqa: E402
@@ -75,6 +81,23 @@ VIEW_Y_M: tuple[float, float] = (-1.0, 6.0)    # robot frame, m, + = forward
 HEAT_FLOOR: float = 0.05             # heat below this isn't drawn
 PATH_COLOR: str = "#2f6fd6"
 INFERNO = matplotlib.colormaps["inferno"]
+# BEV raster extent in the robot frame (right, forward), m: the camera sits
+# CAM_IN_BASE[0] m behind the base.
+BEV_EXTENT: tuple[float, float, float, float] = (
+    XLIM[0], XLIM[1], YLIM[0] + CAM_IN_BASE[0], YLIM[1] + CAM_IN_BASE[0])
+# Training frame shown going through the labeling steps in Fig. 3 (label source run
+# folder, frame PNG): lab, a folding chair and an office chair, no box left out.
+LABEL_EXAMPLE: tuple[str, str] = ("bag_1126_up",
+                                  "rosbag2_alpha_033_2026-11-26_03-56-45_up_t2.0.png")
+MASK_COLORS: tuple[str, ...] = ("#2f6fd6", "#e8871e", "#8e44ad", "#30a14e")
+TRAINED_FC: str = "#dce8f8"          # diagram fill: trained part
+FROZEN_FC: str = "0.88"              # diagram fill: frozen / fixed part
+STEP_FC: str = "white"               # diagram fill: other steps
+# This report's page (ieeeconf + \overrideIEEEmargins): \columnwidth = 245.72 pt and
+# \textwidth = 505.89 pt (TeX points, 72.27 per in), a little narrower than
+# paper_style's 3.5 / 7.16 in.
+PAGE_COLUMN_IN: float = 245.71811 / 72.27
+PAGE_TEXT_IN: float = 505.89 / 72.27
 
 
 @dataclass
@@ -205,6 +228,60 @@ def pick_teaser(fr: dict[str, npt.NDArray]) -> list[tuple[int, float, int]]:
     return sorted(out, key=lambda r: -r[2])
 
 
+def online_frame(i: int) -> tuple[float, UpFrame, npt.NDArray[np.float32], GoalPlan]:
+    """One frame of :data:`TEASER_BAG` through the online half of the pipeline.
+
+    Parameters
+    ----------
+    i : int
+        Frame index into ``frames.npz`` of :data:`TEASER_BAG`.
+
+    Returns
+    -------
+    t : float
+        Frame time, s since the bag's first up-camera frame.
+    frame : UpFrame
+        Full-resolution color, depth and intrinsics from the bag.
+    heat : np.ndarray
+        (H, W) float32 heatmap in [0, 1] from :data:`CKPT`.
+    plan : GoalPlan
+        Goal region, path and command on the exported costmap.
+    """
+    from src.model.bev import load_up_frames     # mcap; only needed here
+    from src.model.infer import HeatmapPredictor   # torch; only needed here
+
+    fr = load_frames(TEASER_BAG)
+    t = float(fr["t"][i])
+    frame = load_up_frames(BAGS_DIR / TEASER_BAG, [t])[t]
+    heat: npt.NDArray[np.float32] = HeatmapPredictor(CKPT)(frame.rgb)
+    return t, frame, heat, plan_goal(fr, i)
+
+
+def bev_heat_rgb(frame: UpFrame, heat: npt.NDArray[np.float32]
+                 ) -> tuple[npt.NDArray[np.float64], str]:
+    """Bird's-eye view of the heat over the floor's gray level, robot frame.
+
+    Returns
+    -------
+    img : np.ndarray
+        (ny, nx, 3) float RGB, row 0 = nearest (``imshow(origin="lower")`` with
+        :data:`BEV_EXTENT`). Unseen cells white, seen cells gray (brightness of the
+        camera image), cells with heat >= :data:`HEAT_FLOOR` in inferno.
+    floor_how : str
+        How the floor plane was found (RANSAC fit or the nominal height).
+    """
+    from src.model.bev import bev     # mcap; only needed here
+
+    bev_rgb, (bev_h,), floor_how = bev(frame, [heat])
+    seen = ~np.isnan(bev_rgb).any(-1)
+    gray = np.where(seen, 0.55 + 0.35 * np.nan_to_num(bev_rgb.mean(-1)), 1.0)
+    img: npt.NDArray[np.float64] = np.repeat(gray[..., None], 3, -1)
+    h = np.nan_to_num(bev_h)
+    hot = h >= HEAT_FLOOR
+    img[hot] = INFERNO(h[hot])[:, :3]
+    return img, floor_how
+
+
 def fig_teaser(out: Path, i: int) -> dict[str, object]:
     """Fig. 2: camera + heatmap, BEV heat, goal region and path (three PDFs).
 
@@ -220,14 +297,9 @@ def fig_teaser(out: Path, i: int) -> dict[str, object]:
     dict
         Numbers for the caption (frame time, heat peak, path length, command).
     """
-    from src.model.bev import bev, load_up_frames     # mcap; only needed here
-    from src.model.infer import HeatmapPredictor, overlay   # torch; only needed here
+    from src.model.infer import overlay   # torch; only needed here
 
-    fr = load_frames(TEASER_BAG)
-    t = float(fr["t"][i])
-    frame = load_up_frames(BAGS_DIR / TEASER_BAG, [t])[t]
-    heat: npt.NDArray[np.float32] = HeatmapPredictor(CKPT)(frame.rgb)     # (H, W) in [0, 1]
-    p = plan_goal(fr, i)
+    t, frame, heat, p = online_frame(i)
 
     # (a) camera + heatmap
     rgb = overlay(frame.rgb, heat, alpha=0.6, floor=HEAT_FLOOR)
@@ -240,19 +312,11 @@ def fig_teaser(out: Path, i: int) -> dict[str, object]:
     plt.close(fig)
 
     # (b) BEV of the heat, robot frame (camera CAM_IN_BASE[0] m behind the base)
-    bev_rgb, (bev_h,), floor_how = bev(frame, [heat])
-    seen = ~np.isnan(bev_rgb).any(-1)
-    gray = np.where(seen, 0.55 + 0.35 * np.nan_to_num(bev_rgb.mean(-1)), 1.0)
-    img = np.repeat(gray[..., None], 3, -1)
-    h = np.nan_to_num(bev_h)
-    hot = h >= HEAT_FLOOR
-    img[hot] = INFERNO(h[hot])[:, :3]
-    cam_y = CAM_IN_BASE[0]
+    img, floor_how = bev_heat_rgb(frame, heat)
     side = 1.6
     fig, ax = plt.subplots(figsize=(side, side * (VIEW_Y_M[1] - VIEW_Y_M[0])
                                     / (VIEW_X_M[1] - VIEW_X_M[0])))
-    ax.imshow(img, origin="lower", interpolation="nearest",
-              extent=(XLIM[0], XLIM[1], YLIM[0] + cam_y, YLIM[1] + cam_y))
+    ax.imshow(img, origin="lower", interpolation="nearest", extent=BEV_EXTENT)
     _robot_marker(ax)
     _view_axes(ax)
     paper_style.save(fig, out / "fig_teaser_bev")
@@ -303,6 +367,333 @@ def fig_teaser_legend(out: Path) -> None:
     plt.close(fig)
 
 
+class Canvas:
+    """A figure whose single axes is measured in inches, for block diagrams.
+
+    Parameters
+    ----------
+    w, h : float
+        Figure size, in. Data coordinates run from (0, 0) at the lower left to
+        (w, h), so positions and sizes below are inches on the page.
+    """
+
+    def __init__(self, w: float, h: float) -> None:
+        self.fig = plt.figure(figsize=(w, h))
+        self.ax = self.fig.add_axes((0.0, 0.0, 1.0, 1.0))
+        self.w, self.h = w, h
+
+    def finish(self) -> None:
+        """Fix the limits (``imshow`` moves them) and hide the axes."""
+        self.ax.set_xlim(0, self.w)
+        self.ax.set_ylim(0, self.h)
+        self.ax.set_aspect("equal")
+        self.ax.axis("off")
+
+    def image(self, img: npt.NDArray, x: float, y: float, w: float, h: float,
+              label: str | None = None, interpolation: str = "bilinear",
+              origin: str = "upper") -> None:
+        """Image filling the box with lower-left corner (x, y), size w x h in, framed."""
+        self.ax.imshow(img, extent=(x, x + w, y, y + h), interpolation=interpolation,
+                       origin=origin, zorder=1)
+        self.ax.add_patch(Rectangle((x, y), w, h, fill=False, lw=0.4, ec="0.3", zorder=3))
+        if label is not None:
+            self.ax.text(x + w / 2, y - 0.04, label, ha="center", va="top",
+                         fontsize=paper_style.FONT_PT - 1)
+
+    def box(self, x: float, y: float, w: float, h: float, text: str,
+            fc: str = STEP_FC, hatch: str | None = None, fontsize: float | None = None,
+            ls: str = "-") -> None:
+        """Rounded box with centred text."""
+        from matplotlib.patches import FancyBboxPatch
+        self.ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0,rounding_size=0.04",
+                                         fc=fc, ec="0.25", lw=0.5, hatch=hatch, ls=ls,
+                                         zorder=2))
+        self.ax.text(x + w / 2, y + h / 2, text, ha="center", va="center", zorder=4,
+                     fontsize=fontsize or paper_style.FONT_PT - 1, linespacing=1.15)
+
+    def arrow(self, xy0: tuple[float, float], xy1: tuple[float, float],
+              text: str | None = None, path: list[tuple[float, float]] | None = None) -> None:
+        """Arrow from ``xy0`` to ``xy1``, optionally through the corners ``path``."""
+        pts = [xy0, *(path or []), xy1]
+        if len(pts) > 2:
+            xs, ys = zip(*pts[:-1])
+            self.ax.plot(xs, ys, color="0.2", lw=0.6, solid_capstyle="butt", zorder=2)
+        self.ax.annotate("", xy=pts[-1], xytext=pts[-2], zorder=2,
+                         arrowprops=dict(arrowstyle="-|>,head_length=0.25,head_width=0.12",
+                                         lw=0.6, color="0.2", shrinkA=0, shrinkB=0))
+        if text is not None:
+            (xa, ya), (xb, yb) = pts[-2], pts[-1]
+            self.ax.text((xa + xb) / 2, max(ya, yb) + 0.03, text, ha="center", va="bottom",
+                         fontsize=paper_style.FONT_PT - 1.5)
+
+
+def _label_example() -> tuple[npt.NDArray[np.uint8], "FrameLabel", list[npt.NDArray[np.bool_]]]:
+    """Frame, auto-labels and seat masks of :data:`LABEL_EXAMPLE` (640 x 360).
+
+    Returns
+    -------
+    rgb : np.ndarray
+        (360, 640, 3) uint8 RGB.
+    label : FrameLabel
+        After the usual filters (:func:`src.model.dataset.split_seats`).
+    masks : list of np.ndarray
+        (360, 640) bool, one per kept seat.
+    """
+    from src.model.dataset import SOURCES, split_seats, load_labels
+    src = next(s for s in SOURCES if s.labels_dir.name == LABEL_EXAMPLE[0])
+    lab = split_seats(next(lb for lb in load_labels(src) if lb.image == LABEL_EXAMPLE[1]))
+    bgr = cv2.imread(str(src.frames_dir / lab.image))
+    rgb: npt.NDArray[np.uint8] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    stem = Path(lab.image).stem
+    masks = [cv2.imread(str(src.labels_dir / "masks" / f"{stem}_{s.index}.png"),
+                        cv2.IMREAD_GRAYSCALE) > 127 for s in lab.seats]
+    return rgb, lab, masks
+
+
+def fig_pipeline(out: Path, i: int) -> dict[str, object]:
+    """Fig. 3: the offline (labels, training) and online (on the Glide) halves.
+
+    Parameters
+    ----------
+    out : Path
+        Output folder.
+    i : int
+        Teaser frame index (the online row shows the same frame as Fig. 2).
+
+    Returns
+    -------
+    dict
+        The example frames and the numbers printed in the figure.
+
+    Notes
+    -----
+    Offline row: one training frame (:data:`LABEL_EXAMPLE`) through the gate, the
+    grounding boxes and seat points, the SAM masks, the YOLO cross-check, the peaked
+    target (:func:`src.model.dataset.seat_heatmap`) and training. Online row: the
+    teaser frame through the model, the BEV projection, the goal region with the
+    navigation-function path, and the steering command.
+    """
+    from src.model.dataset import COMBINED_MIN, seat_heatmap
+    from src.model.infer import overlay
+
+    rgb, lab, masks = _label_example()
+    H, W = rgb.shape[:2]
+    target = seat_heatmap(masks, H, W)
+    t, frame, heat, p = online_frame(i)
+
+    cv = Canvas(PAGE_TEXT_IN - 0.02, 2.05)
+    iw, ih = 1.04, 1.04 * 9 / 16          # in, a 16:9 thumbnail
+    bw = 0.7                              # in, a step box
+    x0 = 0.2                              # in, after the row titles
+    gap = (cv.w - x0 - 4 * iw - 3 * bw) / 6
+    y1, y2 = 1.32, 0.2                    # in, bottom of the offline / online row
+    for y, title in ((y1, "offline"), (y2, "on the Glide")):
+        cv.ax.text(0.06, y + ih / 2, title, rotation=90, ha="center", va="center",
+                   fontsize=paper_style.FONT_PT, fontweight="bold")
+
+    # Offline: frame -> gate -> boxes + points -> masks -> cross-check -> target -> train
+    sx, sy = W / lab.width, H / lab.height
+    x = x0
+    cv.image(rgb, x, y1, iw, ih, "Glide frame")
+    xs = [x]
+    x += iw + gap
+    cv.box(x, y1, bw, ih, f"VLM: any seat?\n$p_\\mathrm{{sit}}={lab.p_sit:.2f}$\n"
+                           r"$\geq 0.3$")
+    xs.append(x)
+    x += bw + gap
+    cv.image(rgb, x, y1, iw, ih, "boxes, seat points")
+    for k, s in enumerate(lab.seats):
+        c = MASK_COLORS[k % len(MASK_COLORS)]
+        bx0, by0, bx1, by1 = (s.box[0] * sx, s.box[1] * sy, s.box[2] * sx, s.box[3] * sy)
+        cv.ax.add_patch(Rectangle((x + bx0 / W * iw, y1 + ih - by1 / H * ih),
+                                  (bx1 - bx0) / W * iw, (by1 - by0) / H * ih,
+                                  fill=False, ec=c, lw=0.8, zorder=3))
+        cv.ax.plot(x + s.point[0] * sx / W * iw, y1 + ih - s.point[1] * sy / H * ih,
+                   marker="o", ms=2.5, color=c, mec="white", mew=0.4, zorder=4)
+    xs.append(x)
+    x += iw + gap
+    tint = rgb.astype(np.float64) / 255 * 0.45 + 0.35
+    for k, m in enumerate(masks):
+        tint[m] = 0.35 * tint[m] + 0.65 * np.array(
+            matplotlib.colors.to_rgb(MASK_COLORS[k % len(MASK_COLORS)]))
+    cv.image(tint, x, y1, iw, ih, "SAM 2.1 masks")
+    xs.append(x)
+    x += iw + gap
+    cv.box(x, y1, bw, ih, f"YOLO\ncross-check\n$s\\geq{COMBINED_MIN:g}$")
+    xs.append(x)
+    x += bw + gap
+    cv.image(INFERNO(target)[..., :3], x, y1, iw, ih, "target $S$")
+    xs.append(x)
+    x += iw + gap
+    cv.box(x, y1, bw, ih, "train head\nmasked MSE\n+ ADE-Aff.", fc=TRAINED_FC)
+    xs.append(x)
+    widths = [iw, bw, iw, iw, bw, iw, bw]
+    for a in range(6):
+        cv.arrow((xs[a] + widths[a], y1 + ih / 2), (xs[a + 1], y1 + ih / 2))
+    x_train = xs[-1]
+
+    # Online: camera -> model -> heatmap -> BEV -> goal + path -> command
+    mw = ih * (VIEW_X_M[1] - VIEW_X_M[0]) / (VIEW_Y_M[1] - VIEW_Y_M[0])   # map panel width
+    widths2 = [iw, bw, iw, mw, mw, bw]
+    gap2 = (cv.w - x0 - sum(widths2)) / 5
+    xs2 = [x0]
+    for wd in widths2[:-1]:
+        xs2.append(xs2[-1] + wd + gap2)
+    cam = cv2.resize(frame.rgb, (640, 360), interpolation=cv2.INTER_AREA)
+    cv.image(cam, xs2[0], y2, iw, ih, "camera frame")
+    cv.box(xs2[1], y2, bw, ih, "AffordGlide\n(YOLO26n\n+ head)", fc=TRAINED_FC)
+    hm = cv2.resize(overlay(frame.rgb, heat, alpha=0.6, floor=HEAT_FLOOR), (640, 360),
+                    interpolation=cv2.INTER_AREA)
+    cv.image(hm, xs2[2], y2, iw, ih, r"heatmap $\hat S$")
+
+    def to_panel(xr: npt.ArrayLike, yr: npt.ArrayLike, px: float
+                 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        """Robot-frame metres (right, forward) -> canvas inches of the panel at x = px."""
+        u = (np.asarray(xr, float) - VIEW_X_M[0]) / (VIEW_X_M[1] - VIEW_X_M[0])
+        v = (np.asarray(yr, float) - VIEW_Y_M[0]) / (VIEW_Y_M[1] - VIEW_Y_M[0])
+        return px + u * mw, y2 + v * ih
+
+    # BEV: the raster is larger than the view; place it and clip to the panel.
+    bimg, _ = bev_heat_rgb(frame, heat)
+    (ex0, ex1), (ey0, ey1) = to_panel([BEV_EXTENT[0], BEV_EXTENT[1]],
+                                      [BEV_EXTENT[2], BEV_EXTENT[3]], xs2[3])
+    im = cv.ax.imshow(bimg, origin="lower", interpolation="nearest",
+                      extent=(ex0, ex1, ey0, ey1), zorder=1)
+    clip = Rectangle((xs2[3], y2), mw, ih, transform=cv.ax.transData, fill=False, lw=0)
+    cv.ax.add_patch(clip)
+    im.set_clip_path(clip)
+    cv.ax.add_patch(Rectangle((xs2[3], y2), mw, ih, fill=False, lw=0.4, ec="0.3", zorder=3))
+    cv.ax.text(xs2[3] + mw / 2, y2 - 0.04, "BEV", ha="center", va="top",
+               fontsize=paper_style.FONT_PT - 1)
+    rx, ry = to_panel(0.0, 0.0, xs2[3])
+    cv.ax.plot(rx, ry, marker="^", color=ROBOT_COLOR, ms=3, ls="", zorder=4)
+
+    view = robot_view(costmap_rgb(p.occupancy, p.seats, p.goals), p)
+    cv.image(view, xs2[4], y2, mw, ih, "goal, path", interpolation="nearest")
+    pr = to_robot(p.path_xy, p.pose)
+    px_, py_ = to_panel(pr[:, 0], pr[:, 1], xs2[4])
+    cv.ax.plot(px_, py_, color=PATH_COLOR, lw=0.8, zorder=4)
+    rx, ry = to_panel(0.0, 0.0, xs2[4])
+    cv.ax.plot(rx, ry, marker="^", color=ROBOT_COLOR, ms=3, ls="", zorder=4)
+
+    cv.box(xs2[5], y2, bw, ih, f"steer\n$\\omega={p.angular_z:+.1f}$\nrad/s")
+    texts = [None, None, "+ depth", None, None]
+    for a in range(5):
+        cv.arrow((xs2[a] + widths2[a], y2 + ih / 2), (xs2[a + 1], y2 + ih / 2), texts[a])
+    # Trained weights: down from the training box, left above the online row, into the model.
+    ym = (y2 + ih + y1) / 2 + 0.02
+    cv.arrow((x_train + bw / 2, y1), (xs2[1] + bw / 2, y2 + ih),
+             path=[(x_train + bw / 2, ym), (xs2[1] + bw / 2, ym)])
+    cv.ax.text((x_train + xs2[1] + bw) / 2, ym - 0.03, "trained weights", ha="center",
+               va="top", fontsize=paper_style.FONT_PT - 1.5)
+    cv.finish()
+    paper_style.save(cv.fig, out / "fig_pipeline")
+    plt.close(cv.fig)
+    return {"label_example": LABEL_EXAMPLE[1], "p_sit": round(lab.p_sit, 3),
+            "seats": [s.label for s in lab.seats], "online_frame": i,
+            "angular_z_rps": round(p.angular_z, 2)}
+
+
+def trainable_params(ckpt: Path = CKPT) -> int:
+    """Parameters of the checkpoint outside the frozen YOLO26n (the trained head)."""
+    import torch     # only needed here
+    sd = torch.load(ckpt, map_location="cpu")
+    return int(sum(v.numel() for k, v in sd.items()
+                   if not k.startswith("_feature_extractor") and v.is_floating_point()))
+
+
+def fig_arch(out: Path, i: int) -> dict[str, object]:
+    """Fig. 4: AffordGlide, the frozen YOLO26n and the trained head (column width).
+
+    Parameters
+    ----------
+    out : Path
+        Output folder.
+    i : int
+        Teaser frame index, for the input and output thumbnails.
+
+    Returns
+    -------
+    dict
+        Trainable parameter count.
+
+    Notes
+    -----
+    Shapes are for the padded 640 x 384 input: P3, P4, P5 at strides 8, 16, 32
+    (48 x 80, 24 x 40, 12 x 20) with 64, 128, 256 channels; each to 256 channels by a
+    1 x 1 convolution, P4 and P5 upsampled (nearest) to 48 x 80, concatenated (768),
+    3 x 3 conv 768 + SiLU, 3 x 3 conv to 1 channel, bilinear x8 to 384 x 640.
+    """
+    _, frame, heat, _ = online_frame(i)
+    n_par = trainable_params()
+
+    cv = Canvas(PAGE_COLUMN_IN - 0.02, 1.62)
+    fs = paper_style.FONT_PT - 1.5
+    # Input thumbnail
+    tw, th = 0.5, 0.5 * 9 / 16
+    cam = cv2.resize(frame.rgb, (320, 180), interpolation=cv2.INTER_AREA)
+    ymid = 0.85
+    cv.image(cam, 0.0, ymid - th / 2, tw, th)
+    cv.ax.text(tw / 2, ymid - th / 2 - 0.03, "$\\mathbf{x}$\n384$\\times$640", ha="center",
+               va="top", fontsize=fs)
+    # Frozen detector
+    fx, fw, fy0, fy1 = 0.62, 0.52, 0.25, 1.45
+    cv.box(fx, fy0, fw, fy1 - fy0, "YOLO26n\nbackbone\n+ neck\n(frozen)", fc=FROZEN_FC,
+           fontsize=fs)
+    cv.arrow((tw, ymid), (fx, ymid))
+    # Pyramid levels -> 1x1 convs -> upsampling
+    levels = [("$F_3$", 64, "48$\\times$80", None), ("$F_4$", 128, "24$\\times$40", 2),
+              ("$F_5$", 256, "12$\\times$20", 4)]
+    ys = [1.25, 0.85, 0.45]
+    cx, cw = 1.6, 0.36              # 1x1 conv boxes
+    ux, uw = 2.04, 0.22             # upsampling boxes
+    kx, kw = 2.34, 0.14             # concat bar
+    bh = 0.2
+    for (name, ch, hw, up), y in zip(levels, ys):
+        cv.arrow((fx + fw, y), (cx, y))
+        cv.ax.text((fx + fw + cx) / 2, y + 0.03, f"{name} {ch}", ha="center", va="bottom",
+                   fontsize=fs)
+        cv.ax.text((fx + fw + cx) / 2, y - 0.03, hw, ha="center", va="top", fontsize=fs - 0.5,
+                   color="0.35")
+        cv.box(cx, y - bh / 2, cw, bh, "1$\\times$1, 256", fc=TRAINED_FC, fontsize=fs)
+        if up is None:
+            cv.arrow((cx + cw, y), (kx, y))
+        else:
+            cv.arrow((cx + cw, y), (ux, y))
+            cv.box(ux, y - bh / 2, uw, bh, f"$\\uparrow${up}", fc=STEP_FC, fontsize=fs)
+            cv.arrow((ux + uw, y), (kx, y))
+    cv.box(kx, ys[-1] - bh / 2, kw, ys[0] - ys[-1] + bh, "", fc=STEP_FC)
+    cv.ax.text(kx + kw / 2, ymid, "concat  768$\\times$48$\\times$80", rotation=90,
+               ha="center", va="center", fontsize=fs)
+    # Head: 3x3 conv 768 + SiLU -> 3x3 conv 1 -> bilinear x8, stacked downwards
+    hx, hw_ = 2.6, 0.5
+    hys = [1.25, 0.9, 0.55]
+    texts = ["3$\\times$3, 768\nSiLU", "3$\\times$3, 1", "bilinear\n$\\uparrow$8"]
+    fcs = [TRAINED_FC, TRAINED_FC, STEP_FC]
+    hb = 0.24
+    cv.arrow((kx + kw, hys[0]), (hx, hys[0]))
+    for k, (y, tx, fc) in enumerate(zip(hys, texts, fcs)):
+        cv.box(hx, y - hb / 2, hw_, hb, tx, fc=fc, fontsize=fs)
+        if k:
+            cv.arrow((hx + hw_ / 2, hys[k - 1] - hb / 2), (hx + hw_ / 2, y + hb / 2))
+    # Output thumbnail under the head
+    ox = hx + hw_ / 2 - tw / 2
+    oy = 0.03
+    hm = INFERNO(np.clip(cv2.resize(heat, (320, 180), interpolation=cv2.INTER_AREA), 0, 1))
+    cv.arrow((hx + hw_ / 2, hys[-1] - hb / 2), (hx + hw_ / 2, oy + th))
+    cv.image(hm[..., :3], ox, oy, tw, th)
+    cv.ax.text(ox - 0.04, oy + th / 2, "$\\hat S$", ha="right", va="center", fontsize=fs + 0.5)
+    # Trained part: dashed outline and parameter count
+    cv.ax.add_patch(Rectangle((cx - 0.05, 0.33), hx + hw_ + 0.05 - (cx - 0.05), 1.2,
+                              fill=False, ls=(0, (3, 2)), lw=0.5, ec="#2f6fd6", zorder=1))
+    cv.ax.text(cx - 0.02, 1.5, f"trained head, {n_par / 1e6:.2f} M parameters",
+               ha="left", va="top", fontsize=fs, color="#2f6fd6")
+    cv.finish()
+    paper_style.save(cv.fig, out / "fig_arch")
+    plt.close(cv.fig)
+    return {"trainable_params": n_par}
+
+
 def _robot_marker(ax: plt.Axes) -> None:
     """The Glide at the origin of the robot frame, heading up."""
     ax.plot(0, 0, marker="^", color=ROBOT_COLOR, ms=5, ls="", zorder=4)
@@ -344,6 +735,10 @@ def main(argv: list[str] | None = None) -> int:
     i = TEASER_FRAME if TEASER_FRAME is not None else pick_teaser(fr)[0][0]
     results["teaser"] = fig_teaser(args.out, i)
     print("teaser:", results["teaser"])
+    results["pipeline"] = fig_pipeline(args.out, i)
+    print("pipeline:", results["pipeline"])
+    results["arch"] = fig_arch(args.out, i)
+    print("arch:", results["arch"])
     (args.out / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     print(f"wrote {args.out}")
     return 0
