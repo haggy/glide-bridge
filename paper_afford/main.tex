@@ -715,9 +715,11 @@ section shows.
 
 \begin{table}[t]
   \caption{Training runs in order, each scored on the test recordings, with columns
-  as in Table~\ref{table:main}. Bench is the peak hit on the bench recordings, which
-  are training data from row~5 on. Rows 1 to~5 use Glide data only. Ranges cover the
-  four learning rates of row~1. The best value of each column is in bold.}\label{table:ablation}
+  as in Table~\ref{table:main}. Each row keeps every change of the rows above it and
+  adds one more. Rows 7 and~8 change how the ADE labels are used, with flat or peaked
+  targets for the ADE objects. Row~9 repeats row~8 at half the learning rate, and
+  row~8 is the final model. Bench is the peak hit on the bench recordings.
+  The best value of each column is in bold.}\label{table:ablation}
   \centering
   \scriptsize
   \setlength{\tabcolsep}{2.5pt}
