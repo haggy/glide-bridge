@@ -76,7 +76,7 @@ the ability to sit on them.
 
 I train a lightweight affordance-based model that predicts a sittability heatmap from the Glide's
 forward camera. Glide recordings are preprocessed, labeled, and masked by an auto-label
-pipeline consisting of a vision-language model deciding which objects are sittable, SAM model 
+pipeline consisting of a vision-language model deciding which objects are sittable, a SAM model 
 draws their masks, and an object detector cross-checks them. The affordance model is a small head
 on a frozen YOLO26n backbone, trained on recordings from the Glide and on public
 ADE-Affordance images.
@@ -125,7 +125,7 @@ relative to the user, not on its name~\cite{mark1987eyeheight}. Zhu and
 Zhu~\cite{zhu2026affordance} separate affordance from functionality. What an object
 was designed for, like a low wall, offers sitting although seating is not its function.
 Most learned affordance models, however, are built for tabletop
-manipulation~\cite{tang2025uad,yuan2024robopoint,li2025affgrasp} and lane-keeping. Those that do
+manipulation~\cite{tang2025uad,yuan2024robopoint,li2025affgrasp} and lane-keeping~\cite{glidance2026product,glidance2026tech}. Those that do
 cover sitting, such as OOAL~\cite{li2024ooal} and
 ADE-Affordance~\cite{chuang2018ade_affordance}, learn it from photos taken close up
 or at eye height. The Glide's forward camera sits at the handle, about 0.67\,m
@@ -197,40 +197,70 @@ robot, and Section~\ref{sec:conclusions} concludes.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{RELATED WORK}\label{sec:related}
-% Rubric: R-c describe the cited papers (2 pts), R-d situate this work (2 pts).
-% End every paragraph with how this paper differs. Need >= 6 references in total.
+% First draft (2026-12-11). Rubric: R-c describe the cited papers (2 pts), R-d
+% situate this work (2 pts); each paragraph ends with how this paper differs.
+% Descriptions follow the proposal's Related Work and the papers' abstracts; check
+% the ones marked VERIFY in biblio/refs.bib against the papers themselves.
 
-\textit{Affordance and sittability.}
-\TODO{Gibson~\cite{gibson1979ecological}, Mark~\cite{mark1987eyeheight}, Zhu and
-Zhu~\cite{zhu2026affordance}; Grabner et al.~\cite{grabner2011chair} fit a seated
-human to 3-D scenes. Difference: we learn it from the robot's images, in a
-navigation setting.}
+\textit{Affordance and sittability.} Gibson~\cite{gibson1979ecological} defined
+an affordance as what the environment offers an animal, relative to the animal's
+own body. Mark~\cite{mark1987eyeheight} showed that people judge the highest
+surface they can sit on in proportion to their own eye height, and adjust the
+judgment when their eye height is changed; sittability is perceived relative to
+the body, not read from an object's category. Zhu and Zhu~\cite{zhu2026affordance}
+review computational work on affordance and functionality, name sittable surfaces
+as a basic scene affordance, and note that current methods combine geometric
+analysis with learned patterns. Grabner et al.~\cite{grabner2011chair} detect
+places to sit by fitting a simulated seated person to 3-D scenes, which carries
+over from chairs to benches and sofas. These works define and test the affordance
+on full 3-D models or in the laboratory. I learn it from the images of a moving
+robot, where the decision has to be made in real time.
 
-\textit{Learned affordance maps.}
-\TODO{AffordanceNet~\cite{do2018affordancenet}; AGD20K and
-OOAL~\cite{luo2022agd20k,li2024ooal} (one-shot, CLIP/DINOv2 features, ``sit on''
-class, our baseline); ADE-Affordance~\cite{chuang2018ade_affordance} (sit/run/grasp
-labels on ADE20K~\cite{zhou2017ade20k}, used as extra training data). Difference:
-object-centric or eye-height photos vs.\ a walker-height camera.}
+\textit{Learned affordance maps.} AffordanceNet~\cite{do2018affordancenet} detects
+objects in RGB images and segments the affordances of their parts, such as where a
+tool can be grasped or cut with. AGD20K~\cite{luo2022agd20k} learns to ground
+affordances on objects from images of people using them, and includes ``sit on''
+among its categories. OOAL~\cite{li2024ooal} builds on it with frozen foundation
+model features and learns each affordance from a single example image, which lets
+it generalize to new objects. ADE-Affordance~\cite{chuang2018ade_affordance}
+labels the objects in ADE20K~\cite{zhou2017ade20k} scenes for whether a person can
+sit on, run on or grasp them, including cases where an action is possible but not
+appropriate. Most of these images are photographed close up or at eye height, and
+their definition of ``sittable'' is broad: in ADE-Affordance, floors and beds
+count. I use OOAL as the baseline and ADE-Affordance as extra training data, after
+filtering its labels to seats (Section~\ref{sec:ade}).
 
-\textit{Distilling labels from foundation models.}
-\TODO{UAD~\cite{tang2025uad} distills affordance labels from VLMs into a light
-decoder; RoboPoint~\cite{yuan2024robopoint}, AffordGrasp~\cite{tang2025affordgrasp};
-GLOVER++~\cite{ma2025glover} and Aff-Grasp~\cite{li2025affgrasp} learn from human
-behavior. Tools used: Qwen~\cite{qwen2026}, SAM~2~\cite{ravi2024sam2}. Difference:
-same recipe applied to navigation, VLM runs offline only.}
+\textit{Labels from foundation models.} Instead of labeling images by hand, recent
+work distills affordances from large pretrained models. UAD~\cite{tang2025uad}
+queries vision and vision-language models for affordance labels and trains a
+lightweight, task-conditioned decoder on frozen features; the decoder generalizes
+to real scenes and new object categories. RoboPoint~\cite{yuan2024robopoint}
+instruction-tunes a vision-language model to output image points where an action
+should happen, and AffordGrasp~\cite{tang2025affordgrasp} infers the task from an
+implicit request before grasping, much like ``I need to sit''.
+Aff-Grasp~\cite{li2025affgrasp} and GLOVER++~\cite{ma2025glover} instead learn
+affordances from videos and images of humans interacting with objects. All of
+these target manipulation. I follow UAD's recipe for navigation: a vision-language
+model~\cite{qwen2026} and SAM~2~\cite{ravi2024sam2} label the robot's own frames
+offline, and only the small distilled model runs at test time.
 
-\textit{Real-time affordance detection.}
-\TODO{YOLOA~\cite{yoloa2025} (YOLO backbone + affordance head + LLM adapter;
-YOLOA-light drops the adapter at $\approx$1\,mAP cost); YOLO26~\cite{ultralytics2026}
-and FPN-style feature fusion~\cite{lin2017fpn}. Difference: per-pixel heatmap
-instead of boxes; no language model at all. Do not compare their mAP to our peak hit
-([PREP] Appendix A).}
+\textit{Real-time affordance detection.} YOLOA~\cite{yoloa2025} adds an affordance
+branch to a YOLO object detector and trains it with a large language model
+adapter, which can be dropped after training so that the detector runs at
+real-time rates. My model follows the same idea of a light head on detector
+features, using the multi-scale features of a frozen YOLO26n~\cite{ultralytics2026}
+backbone, fused as in feature pyramid networks~\cite{lin2017fpn}. It differs in two
+ways: it outputs a dense heatmap rather than boxes, because the planner needs a
+goal per pixel, and no language model is used in training, only in labeling.
 
-\textit{Assistive navigation.}
-\TODO{GuideDog~\cite{kim2026guidedog} (egocentric BLV guidance data, no affordance
-labels), BlindPilot~\cite{kayukawa2020blindpilot}, the Glide~\cite{glidance2026}. Difference:
-seats as an affordance, on the real platform.}
+\textit{Assistive navigation.} GuideDog~\cite{kim2026guidedog} is a dataset of
+about 22,000 egocentric street images annotated for guiding blind and low-vision
+pedestrians, with obstacles and directions but no affordances.
+BlindPilot~\cite{kayukawa2020blindpilot} is a robot that leads a blind user to a
+landmark object; it finds empty chairs with an object detector and stereo depth.
+The Glide~\cite{glidance2026} can likewise guide its user to named targets. These
+systems treat a seat as an object class. I treat it as an affordance, and evaluate
+it on recordings from the Glide itself.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{METHOD}\label{sec:method}
