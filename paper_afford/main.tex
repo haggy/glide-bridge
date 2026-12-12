@@ -274,6 +274,12 @@ The Glide~\cite{glidance2026} can likewise guide its user to named targets. Thes
 systems treat a seat as an object class. I treat it as an affordance, and evaluate
 it on recordings from the Glide itself.
 
+\textit{Random sample consensus.} RANSAC~\cite{fischler1981ransac,mathworks2026ransac} 
+is an iterative method for estimating a mathematical model from a data set 
+that contains outliers. It is widely used in 
+computer vision applications and is used here to create a birds-eye-view (BEV)
+of the heatmap so it can be reliably mapped to the costmap.
+
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{METHOD}\label{sec:method}
 % First pass (2026-12-11). Rubric: R-e clearly explained, with contributions,
