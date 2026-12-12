@@ -21,6 +21,12 @@ Outputs in ``--out`` (default ``figures_afford/``):
   teaser frame through the model, BEV, goal region and path, command).
 - ``fig_arch.pdf``: Fig. 4, AffordGlide (frozen YOLO26n, trained head, parameter count
   read from :data:`CKPT`).
+- ``table_data.tex``, ``table_main.tex``, ``table_ablation.tex``, ``table_bench.tex``:
+  the Results tables (tabular only; captions are in ``main.tex``), from the scores of
+  ``demos/afford/evaluate.py`` (cached in ``data/afford_eval/scores.json``; ``--rescore``).
+- ``fig_qual.pdf``: example frames (:data:`QUAL_FRAMES`) through target, ours, OOAL, YOLO.
+- ``fig_live.pdf``: stills of the Dec 3 live run (:data:`LIVE_CLIP`, from the Drive
+  folder "Planner Previews", in ``data/videos/live_1203/``).
 - ``results.json``: the numbers the captions quote, by figure.
 
 Inputs:
@@ -694,6 +700,380 @@ def fig_arch(out: Path, i: int) -> dict[str, object]:
     return {"trainable_params": n_par}
 
 
+def compare_rows(set_name: str, images: list[str]
+                 ) -> list[dict[str, npt.NDArray | str]]:
+    """Frame, target and the three models' maps for chosen frames of one set.
+
+    Parameters
+    ----------
+    set_name : str
+        ``"validation"`` or ``"bench"`` (:func:`demos.compare_ooal.eval_set`).
+    images : list of str
+        Frame file names (``FrameLabel.image``), in the order wanted.
+
+    Returns
+    -------
+    list of dict
+        Per frame: ``image``, ``rgb`` (360, 640, 3) uint8, ``target``, ``valid`` and the
+        maps ``ours``, ``ooal`` (336 x 588 input), ``yolo``, each (360, 640) float32
+        cropped out of the padded grid.
+    """
+    import contextlib
+    import io
+
+    import torch     # only needed here
+    from demos.afford.evaluate import (FINAL, RUNS, YOLO_CLASSES, YOLO_CONF, load_run,
+                                       yolo_map)
+    from demos.compare_ooal import eval_set, ooal_maps
+    from src.model.dataset import SeatHeatmapDataset
+    from ultralytics import YOLO
+
+    labs = eval_set(set_name)
+    idx = [next(k for k, lab in enumerate(labs) if lab.image == im) for im in images]
+    ooal = ooal_maps(set_name, labs, (336, 588), False)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = load_run(next(r for r in RUNS if r.name == FINAL), dev)
+    with contextlib.redirect_stdout(io.StringIO()):
+        yolo = YOLO("yolo26n.pt")
+    ds = SeatHeatmapDataset([labs[k] for k in idx])
+    out: list[dict[str, npt.NDArray | str]] = []
+    for j, k in enumerate(idx):
+        img, tgt, valid = ds[j]
+        top = (img.shape[1] - 360) // 2          # rows of padding above the frame
+        with torch.no_grad(), contextlib.redirect_stdout(io.StringIO()):
+            p = model(img[None].to(dev))[0].float().cpu().numpy()[top:top + 360]
+        rgb = ds.images[j]
+        det = yolo.predict(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), conf=YOLO_CONF,
+                           classes=list(YOLO_CLASSES), verbose=False)[0]
+        oo = cv2.resize(ooal[k].astype(np.float32), (640, 360), interpolation=cv2.INTER_LINEAR)
+        out.append({"image": labs[k].image, "rgb": rgb,
+                    "target": tgt.numpy()[top:top + 360],
+                    "valid": valid.numpy()[top:top + 360],
+                    "ours": np.clip(p, 0, 1), "ooal": np.clip(oo, 0, 1),
+                    "yolo": yolo_map(det, 360, 640)})
+    return out
+
+
+def _heat_panel(ax: plt.Axes, rgb: npt.NDArray[np.uint8], heat: npt.NDArray[np.float32],
+                peak: bool = True) -> None:
+    """The frame with the heatmap blended in where >= HEAT_FLOOR, and its peak (cyan +).
+
+    Notes
+    -----
+    ``out = (1 - a) rgb + a inferno(heat)``, ``a = 0.65`` on warm pixels, as
+    :func:`src.model.infer.overlay` (which also draws the peak).
+    """
+    from src.model.infer import overlay
+    if peak:
+        img = overlay(rgb, heat, alpha=0.65, floor=HEAT_FLOOR)
+    else:
+        a = np.where(heat >= HEAT_FLOOR, 0.65, 0.0)[..., None]
+        img = ((1 - a) * rgb + a * 255 * INFERNO(heat)[..., :3]).astype(np.uint8)
+    ax.imshow(img, interpolation="bilinear")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for sp in ax.spines.values():
+        sp.set_linewidth(0.4)
+
+
+# Qualitative figure (fig:qual): (set, frame, column title). Pinned: the text describes them.
+QUAL_FRAMES: tuple[tuple[str, str, str], ...] = (
+    ("validation", "rosbag2_alpha_033_2026-11-22_04-59-27_up_t9.1.png", "(a) lounge"),
+    ("validation", "rosbag2_alpha_033_2026-11-25_23-29-23_up_t17.7.png", "(b) classroom"),
+    ("bench", "rosbag2_alpha_033_2026-11-26_06-57-47_up_t2.0.png", "(c) wall bench*"),
+    ("validation", "rosbag2_alpha_033_2026-11-22_04-59-27_up_t46.5.png", "(d) missed label"),
+    ("validation", "rosbag2_alpha_033_2026-11-22_04-59-27_up_t93.8.png", "(e) staircase"),
+)
+
+
+def fig_qual(out: Path) -> dict[str, object]:
+    """Qualitative figure (fig:qual): the examples of :data:`QUAL_FRAMES` (columns) through target and models (rows).
+
+    Returns
+    -------
+    dict
+        Per example: the frame and each model's peak value.
+    """
+    rows: list[dict[str, npt.NDArray | str]] = []
+    for set_name in dict.fromkeys(s for s, _, _ in QUAL_FRAMES):
+        ims = [im for s, im, _ in QUAL_FRAMES if s == set_name]
+        rows += compare_rows(set_name, ims)
+    by_image = {r["image"]: r for r in rows}
+    ex = [by_image[im] for _, im, _ in QUAL_FRAMES]
+    kinds = [("target", "auto-label"), ("ours", "ours"), ("ooal", "OOAL"),
+             ("yolo", "YOLO box map")]
+    w = PAGE_TEXT_IN - 0.02
+    lab_w, top_h = 0.16, 0.15              # in: row labels, column titles
+    pw = (w - lab_w) / len(ex)
+    ph = pw * 9 / 16
+    h = top_h + ph * len(kinds)
+    fig = plt.figure(figsize=(w, h))
+    for r, (key, name) in enumerate(kinds):
+        y0 = (h - top_h - (r + 1) * ph + 0.02) / h
+        for c, row in enumerate(ex):
+            ax = fig.add_axes(((lab_w + c * pw + 0.02) / w, y0, (pw - 0.04) / w,
+                               (ph - 0.04) / h))
+            _heat_panel(ax, row["rgb"], row[key], peak=key != "target")    # type: ignore[arg-type]
+            if r == 0:
+                ax.set_title(QUAL_FRAMES[c][2], fontsize=paper_style.FONT_PT, pad=2)
+        fig.text(0.5 * lab_w / w, y0 + 0.5 * (ph - 0.04) / h, name, rotation=90,
+                 ha="center", va="center", fontsize=paper_style.FONT_PT)
+    paper_style.save(fig, out / "fig_qual")
+    plt.close(fig)
+    return {"examples": [{"image": r["image"],
+                          **{k: round(float(r[k].max()), 2) for k, _ in kinds[1:]}}
+                         for r in ex]}
+
+
+# Live-run figure (fig:live, Dec 3): a screen recording of the link viewer (demos/link_demo.sh),
+# 10 fps, 2800 x 2200, four panels. Downloaded from the Drive folder "Planner Previews"
+# into LIVE_DIR. Pinned frames: approaching the armchairs in a hallway lounge.
+LIVE_DIR: Path = ROOT / "data" / "videos" / "live_1203"
+LIVE_CLIP: str = "link_2026-12-03_17-53-53.mp4"
+LIVE_FRAMES: tuple[int, ...] = (268, 402, 536)
+LIVE_FPS: float = 10.0
+# Panels in the 2800 x 2200 recording, (x0, x1, y0, y1) px: the color frame with the
+# heatmap (the planner's input) and the planner preview (cost-to-goal D, path, heading).
+LIVE_HEAT_PX: tuple[int, int, int, int] = (6, 1388, 178, 957)
+LIVE_PLAN_PX: tuple[int, int, int, int] = (1579, 2626, 44, 1091)
+
+
+def fig_live(out: Path) -> dict[str, object]:
+    """Live-run figure (fig:live): stills of the live Dec 3 run, heatmap over planner, one column per moment.
+
+    Returns
+    -------
+    dict
+        The clip, frames and their times (s from the clip start).
+    """
+    cap = cv2.VideoCapture(str(LIVE_DIR / LIVE_CLIP))
+    if not cap.isOpened():
+        raise FileNotFoundError(f"{LIVE_DIR / LIVE_CLIP}: download it from the Drive folder "
+                                "'Planner Previews'")
+    shots: list[tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]]] = []
+    for k in LIVE_FRAMES:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, k)
+        ok, bgr = cap.read()
+        if not ok:
+            raise RuntimeError(f"{LIVE_CLIP}: no frame {k}")
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        x0, x1, y0, y1 = LIVE_HEAT_PX
+        heat = rgb[y0:y1, x0:x1]
+        x0, x1, y0, y1 = LIVE_PLAN_PX
+        plan = rgb[y0:y1, x0:x1]
+        shots.append((cv2.resize(heat, (heat.shape[1] // 2, heat.shape[0] // 2),
+                                 interpolation=cv2.INTER_AREA),
+                      cv2.resize(plan, (plan.shape[1] // 2, plan.shape[0] // 2),
+                                 interpolation=cv2.INTER_AREA)))
+    w = PAGE_COLUMN_IN - 0.02
+    n = len(shots)
+    gap, top_h = 0.05, 0.14               # in
+    pw = (w - gap * (n - 1)) / n
+    hh = pw * shots[0][0].shape[0] / shots[0][0].shape[1]
+    ph = pw * shots[0][1].shape[0] / shots[0][1].shape[1]
+    h = top_h + hh + gap + ph
+    fig = plt.figure(figsize=(w, h))
+    for c, ((heat, plan), k) in enumerate(zip(shots, LIVE_FRAMES)):
+        x = c * (pw + gap) / w
+        a1 = fig.add_axes((x, (ph + gap) / h, pw / w, hh / h))
+        a1.imshow(heat, interpolation="bilinear")
+        a1.set_title(f"$t$ = {k / LIVE_FPS:.1f} s", fontsize=paper_style.FONT_PT, pad=2)
+        a2 = fig.add_axes((x, 0.0, pw / w, ph / h))
+        a2.imshow(plan, interpolation="bilinear")
+        for a in (a1, a2):
+            a.set_xticks([])
+            a.set_yticks([])
+            for sp in a.spines.values():
+                sp.set_linewidth(0.4)
+    paper_style.save(fig, out / "fig_live")
+    plt.close(fig)
+    return {"clip": LIVE_CLIP, "frames": list(LIVE_FRAMES),
+            "t_s": [round(k / LIVE_FPS, 1) for k in LIVE_FRAMES]}
+
+
+# Table I: scene of each recording (from demos/README.md "Rosbag descriptions" for the
+# bags; videos described from their frames). Video recordings are marked (v).
+SCENES: dict[str, str] = {
+    "2026-07-10-10-37-29": "Lab, office chairs (v)",
+    "rosbag2_640x360_1fps_10s_20260714_152637": "Test clip, 1\\,fps (v)",
+    "rosbag2_alpha_033_2026-11-21_08-27-30": "Hall, wooden wall benches (v)",
+    "rosbag2_alpha_033_2026-11-21_08-29-39": "Lounge / cafe",
+    "rosbag2_alpha_033_2026-11-22_04-59-27": "Atrium lounge (night)",
+    "rosbag2_alpha_033_2026-11-23_01-19-36": "Hallways, benches (v)",
+    "rosbag2_alpha_033_2026-11-25_22-59-16": "Office, stationary",
+    "rosbag2_alpha_033_2026-11-25_23-22-25": "Lecture hall",
+    "rosbag2_alpha_033_2026-11-25_23-23-59": "Lecture hall (repeat)",
+    "rosbag2_alpha_033_2026-11-25_23-26-22": "Hallways, atrium, cafe",
+    "rosbag2_alpha_033_2026-11-25_23-29-23": "Classroom",
+    "rosbag2_alpha_033_2026-11-25_23-31-19": "Atrium armchair",
+    "rosbag2_alpha_033_2026-11-25_23-32-14": "Outdoor colonnade",
+    "rosbag2_alpha_033_2026-11-26_03-56-45": "Lab, office chairs",
+    "rosbag2_alpha_033_2026-11-26_06-55-19": "Lobby, built-in bench",
+    "rosbag2_alpha_033_2026-11-26_06-56-56": "Hall, wooden wall benches",
+    "rosbag2_alpha_033_2026-11-26_06-57-47": "Hall, wooden wall bench",
+    "rosbag2_alpha_033_2026-11-26_06-58-34": "Wooden bench close-up",
+    "rosbag2_alpha_033_2026-11-26_07-05-40": "Entrance, steel pillar benches",
+    "rosbag2_alpha_033_2026-11-26_07-06-39": "Entrance, steel benches (repeat)",
+}
+# Bench recordings with seat frames, for Table IV.
+BENCH_RECS: dict[str, str] = {
+    "rosbag2_alpha_033_2026-11-26_06-56-56": "Wooden wall benches",
+    "rosbag2_alpha_033_2026-11-26_06-57-47": "Wooden wall bench",
+    "rosbag2_alpha_033_2026-11-26_07-05-40": "Steel pillar benches",
+    "rosbag2_alpha_033_2026-11-26_07-06-39": "Steel benches (repeat)",
+}
+
+
+def _rec_short(rec: str) -> str:
+    """``rosbag2_alpha_033_2026-11-25_23-29-23`` -> ``11-25 23:29``; videos by date."""
+    import re
+    m = re.search(r"2026-(\d\d)-(\d\d)[_-](\d\d)-(\d\d)", rec)
+    if m:
+        return f"{m[1]}-{m[2]} {m[3]}:{m[4]}"
+    m = re.search(r"2026(\d\d)(\d\d)_(\d\d)(\d\d)", rec)
+    return f"{m[1]}-{m[2]} {m[3]}:{m[4]}" if m else rec
+
+
+def table_data(out: Path) -> dict[str, object]:
+    """Table I: every recording used, its scene, usable frames, seat frames and split.
+
+    Returns
+    -------
+    dict
+        Totals per split.
+    """
+    from collections import Counter
+
+    from src.model.dataset import VAL_RECORDINGS, load_sources
+    kept, dropped = load_sources(camera="up")
+    n = Counter(lab.recording for lab in kept)
+    s = Counter(lab.recording for lab in kept if lab.seats)
+    lines = [r"\begin{tabular}{@{}llrrc@{}}", r"\toprule",
+             r"Recording & Scene & Frames & Seats & Split \\", r"\midrule"]
+    for rec in sorted(n, key=_rec_short):
+        split = "test" if rec in VAL_RECORDINGS else "train"
+        lines.append(f"{_rec_short(rec)} & {SCENES.get(rec, rec)} & {n[rec]:,} & {s[rec]:,} "
+                     f"& {split} \\\\")
+    tot = {sp: [sum(n[r] for r in n if (r in VAL_RECORDINGS) == (sp == "test")),
+                sum(s[r] for r in n if (r in VAL_RECORDINGS) == (sp == "test"))]
+           for sp in ("train", "test")}
+    lines += [r"\midrule",
+              f"\\multicolumn{{2}}{{@{{}}l}}{{Training ({len(n) - len(VAL_RECORDINGS)} "
+              f"recordings)}} & {tot['train'][0]:,} & {tot['train'][1]:,} & \\\\",
+              f"\\multicolumn{{2}}{{@{{}}l}}{{Test ({len(VAL_RECORDINGS)} recordings)}} & "
+              f"{tot['test'][0]:,} & {tot['test'][1]:,} & \\\\",
+              r"\bottomrule", r"\end{tabular}"]
+    (out / "table_data.tex").write_text("\n".join(lines) + "\n")
+    return {"recordings": len(n), "frames": len(kept), "seat_frames": sum(s.values()),
+            "train": tot["train"], "test": tot["test"], "dropped": dict(dropped)}
+
+
+def _f2(x: float) -> str:
+    """Two decimals, no leading zero issues for LaTeX."""
+    return f"{x:.2f}"
+
+
+def table_main(out: Path, sc: dict[str, dict[str, object]]) -> dict[str, object]:
+    """Table II: ours vs. baselines on the held-out recordings.
+
+    Returns
+    -------
+    dict
+        The table's numbers plus peak hit per held-out recording.
+    """
+    from demos.afford.evaluate import FINAL, GLIDE_ONLY, YOLO_NAME
+    v = sc["validation"]
+    models: dict[str, dict] = v["models"]          # type: ignore[assignment]
+    rows = [(FINAL, "Ours, Glide + ADE"), (GLIDE_ONLY, "Ours, Glide only"),
+            (YOLO_NAME, "COCO YOLO26n boxes"), ("OOAL 336x588", r"OOAL, $336\times588$"),
+            ("OOAL 224x224", r"OOAL, $224\times224$")]
+    best = {k: max(models[m][k] for m, _ in rows)
+            for k in ("peak_hit", "frame_auroc", "pixel_ap", "best_iou")}
+
+    def cell(m: str, k: str) -> str:
+        x = models[m][k]
+        return f"\\textbf{{{_f2(x)}}}" if round(x, 2) == round(best[k], 2) else _f2(x)
+
+    lines = [r"\begin{tabular}{@{}lccccc@{}}", r"\toprule",
+             r"Model & Hit & AUROC & AP & IoU & Loss \\", r"\midrule"]
+    for m, name in rows:
+        lines.append(f"{name} & {cell(m, 'peak_hit')} & {cell(m, 'frame_auroc')} & "
+                     f"{cell(m, 'pixel_ap')} & {cell(m, 'best_iou')} & "
+                     f"{_f2(models[m]['loss_vs_zero'])} \\\\")
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    (out / "table_main.tex").write_text("\n".join(lines) + "\n")
+    per_rec = {name: {_rec_short(r): [h, k] for r, (h, k) in models[m]["rec_hits"].items()}
+               for m, name in rows}
+    return {"n_frames": v["n_frames"], "n_seat": v["n_seat"],
+            "rows": {name: {k: round(models[m][k], 3) for k in
+                            ("peak_hit", "frame_auroc", "pixel_ap", "best_iou", "best_iou_t",
+                             "loss_vs_zero", "seat_peak", "empty_peak")}
+                     for m, name in rows},
+            "peak_hit_per_recording": per_rec}
+
+
+def table_ablation(out: Path, sc: dict[str, dict[str, object]]) -> dict[str, object]:
+    """Table III: every run in order, scored on the same held-out frames (+ bench hit).
+
+    Runs of one sweep (``Run.group``) share a row showing the range over the sweep.
+    """
+    from demos.afford.evaluate import RUNS
+    v: dict[str, dict] = sc["validation"]["models"]     # type: ignore[assignment]
+    b: dict[str, dict] = sc["bench"]["models"]          # type: ignore[assignment]
+    rows: list[tuple[str, list[str]]] = []
+    for r in RUNS:
+        if r.group and rows and rows[-1][0] == r.change:
+            rows[-1][1].append(r.name)
+        else:
+            rows.append((r.change, [r.name]))
+
+    def rng(names: list[str], k: str, src: dict[str, dict]) -> str:
+        xs = [src[n][k] for n in names]
+        lo, hi = _f2(min(xs)), _f2(max(xs))
+        return lo if lo == hi else f"{lo}--{hi}"
+
+    lines = [r"\begin{tabular}{@{}r@{\ }lccccc@{}}", r"\toprule",
+             r" & Change & Hit & AP & IoU & Loss & Bench \\", r"\midrule"]
+    info = []
+    for k, (change, names) in enumerate(rows, 1):
+        lines.append(f"{k} & {change} & {rng(names, 'peak_hit', v)} & "
+                     f"{rng(names, 'pixel_ap', v)} & {rng(names, 'best_iou', v)} & "
+                     f"{rng(names, 'loss_vs_zero', v)} & {rng(names, 'peak_hit', b)} \\\\")
+        info.append({"row": k, "runs": names,
+                     **{f"val_{m}": [round(v[n][m], 3) for n in names]
+                        for m in ("peak_hit", "pixel_ap", "best_iou", "loss_vs_zero",
+                                  "frame_auroc")},
+                     "bench_peak_hit": [round(b[n]["peak_hit"], 3) for n in names]})
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    (out / "table_ablation.tex").write_text("\n".join(lines) + "\n")
+    return {"rows": info}
+
+
+def table_bench(out: Path, sc: dict[str, dict[str, object]]) -> dict[str, object]:
+    """Table IV: peak hit per bench recording (11-26; training data from row 6 on)."""
+    from demos.afford.evaluate import FINAL, GLIDE_ONLY, YOLO_NAME
+    models: dict[str, dict] = sc["bench"]["models"]     # type: ignore[assignment]
+    cols = [("2026-11-28_with_1125", "Before"), (GLIDE_ONLY, "Glide"), (FINAL, "+ADE"),
+            (YOLO_NAME, "YOLO"), ("OOAL 336x588", "OOAL")]
+    lines = [r"\begin{tabular}{@{}l" + "c" * len(cols) + "@{}}", r"\toprule",
+             " & " + " & ".join(c for _, c in cols) + r" \\", r"\midrule"]
+    info: dict[str, dict[str, list[int]]] = {}
+    for rec, name in BENCH_RECS.items():
+        cells = []
+        for m, c in cols:
+            h, k = models[m]["rec_hits"][rec]
+            cells.append(_f2(h / k))
+            info.setdefault(name, {})[c] = [h, k]
+        k_seat = models[FINAL]["rec_hits"][rec][1]
+        lines.append(f"{name} ({k_seat}) & " + " & ".join(cells) + r" \\")
+    lines += [r"\midrule", "All (" + str(sc["bench"]["n_seat"]) + ") & "
+              + " & ".join(_f2(models[m]["peak_hit"]) for m, _ in cols) + r" \\",
+              r"\bottomrule", r"\end{tabular}"]
+    (out / "table_bench.tex").write_text("\n".join(lines) + "\n")
+    return {"per_recording": info,
+            "all": {c: round(models[m]["peak_hit"], 3) for m, c in cols}}
+
+
 def _robot_marker(ax: plt.Axes) -> None:
     """The Glide at the origin of the robot frame, heading up."""
     ax.plot(0, 0, marker="^", color=ROBOT_COLOR, ms=5, ls="", zorder=4)
@@ -721,6 +1101,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, default=ROOT / "figures_afford")
     ap.add_argument("--list-teaser", action="store_true",
                     help="print candidate teaser frames of TEASER_BAG and exit")
+    ap.add_argument("--rescore", action="store_true",
+                    help="re-run the evaluation (demos/afford/evaluate.py) instead of "
+                         "reading data/afford_eval/scores.json")
     args = ap.parse_args(argv)
 
     fr = load_frames(TEASER_BAG)
@@ -739,6 +1122,16 @@ def main(argv: list[str] | None = None) -> int:
     print("pipeline:", results["pipeline"])
     results["arch"] = fig_arch(args.out, i)
     print("arch:", results["arch"])
+    from demos.afford.evaluate import load_scores
+    sc = load_scores(args.rescore)
+    results["data"] = table_data(args.out)
+    results["main"] = table_main(args.out, sc)
+    results["ablation"] = table_ablation(args.out, sc)
+    results["bench"] = table_bench(args.out, sc)
+    results["qual"] = fig_qual(args.out)
+    results["live"] = fig_live(args.out)
+    for k in ("data", "main", "ablation", "bench", "qual", "live"):
+        print(f"{k}:", results[k])
     (args.out / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     print(f"wrote {args.out}")
     return 0

@@ -21,6 +21,7 @@
 \overrideIEEEmargins          % needed to meet printer requirements
 
 \input{preamble/common}
+\usepackage{booktabs}
 % Review version (line numbers, "For Review Only", author hidden) unless \finalversion
 % is defined; the final PDF is built with paper_afford/build_final.sh (-> main_final.pdf).
 \ifdefined\finalversion\else
@@ -151,7 +152,7 @@ become the goal of a navigation function that gives the steering command.
 % bench."). If the COCO YOLO baseline is added (Sec. IV-A), name it in H1 again.
 The experiments test two hypotheses:
 \begin{itemize}
-\item[\textbf{H1}] A small model trained on automatic labels from the robot's own
+\item[\textbf{H1}] A small model trained on automatic labels from the robot's
   viewpoint finds seats more reliably than a pretrained open-vocabulary affordance
   model.
 \item[\textbf{H2}] Public affordance data improves the generalizability of the model
@@ -523,139 +524,278 @@ The person's walking speed is considered to be outside of our control.
 
 %%%%
 \section{RESULTS}\label{sec:results}
+% Draft (2026-12-12). Every number below is in figures_afford/results.json or
+% data/afford_eval/scores.json, both written by demos/afford/main_results.py.
 
 \subsection{Experimental setup}\label{sec:setup}
-% Rubric R-g (6 pts): data used, generation/collection process, train/test sets,
-% evaluation metrics. Make each of the four its own paragraph.
 
-\textit{Collection.}
-\TODO{How the data was recorded (R-g ``generation/collection process''): platform
-(Glidance alpha~2, two Orbbec RGB-D cameras, forward camera at $\approx$0.67\,m,
-640$\times$360, 6\,fps), a person pushing the Glide through BU buildings, ROS~2
-bags, the read-only relay; the frame-rate finding (onboard reducer, color/depth
-sync) and how it limited the data. Labels: generated as in
-Sec.~\ref{sec:labels}. Keep platform-internal details at the level allowed
-([PREP] ``Notes for the slides''). Material: [PREP] 3.1, demos/README.md
-``Rosbag descriptions''.}
+\textit{Collection.} All Glide data comes from one robot, a Glidance alpha~2
+prototype, pushed by a person through buildings on the Boston University campus.
+Its forward camera is an RGB-D camera on the handle, about 0.67\,m above the floor
+(from floor fits to its depth). It records $640\times360$ color and registered depth
+at up to 6\,fps. I recorded ROS~2 bags on the robot and replayed them on a laptop.
+On early recordings the robot kept a color frame only when a depth frame arrived
+within about 10\,ms, so the forward stream fell to 1 to 2.5\,fps with gaps of
+several seconds. This limited how many frames each walk produced. The robot's
+local costmap held no obstacles in any recording, so for the navigation experiments
+I rebuilt it from the same depth and odometry with the robot's costmap settings
+($7\times7$\,m rolling window, 5\,cm cells, 0.2\,m robot radius).
 
-\textit{Data.}
-\TODO{17 Glide recordings (11-21 to 11-26), scenes, lengths (Table~\ref{table:data});
-4,610 usable forward-camera frames; ADE20K/ADE-Affordance: 9,010 training images
-each epoch, 1,000 held out. Note labels are automatic, not hand-checked
-(and say how quality was checked: review sheets, YOLO agreement).}
+\textit{Data.} Table~\ref{table:data} lists the 20 recordings used. Sixteen are
+bags recorded between November~21 and~26, and four are forward-camera videos from
+July and November. They cover lounges, a lecture hall, a classroom, a lab,
+hallways, an outdoor colonnade, wooden benches built into walls and curved steel
+benches around pillars. Every frame was labeled by the pipeline of
+Section~\ref{sec:labels}. After its filters, 4,610 forward-camera frames remain,
+1,696 of them with at least one seat. No label was checked by hand. I reviewed the
+labels on contact sheets and through their agreement with the detector, which is
+how the filters of Section~\ref{sec:labels} were found. The scores below are still
+measured against the automatic labels, so they inherit the labels' errors
+(Section~\ref{sec:limitations}). ADE-Affordance adds 10,011 images, of which 9,010
+are used for training.
 
-\textit{Training and test sets.}
-\TODO{Split by recording, not by frame, because neighbouring frames are near
-duplicates. Train 3,971 frames (1,311 with seats); validation 639 frames (385
-with seats) from two whole held-out recordings: the 11-22 building (a building
-not in training) and an 11-25 classroom. Which recordings are which. The 11-26
-bench bags are in training, so their numbers are an upper bound.}
+\textit{Training and test sets.} Neighbouring frames of one walk are nearly
+identical, so a random split would put copies of the same view on both sides. I
+split by recording instead. The test set is two whole recordings. One is an atrium
+lounge at night (November~22), in a building no training recording visits, and the
+other is a classroom full of chairs (November~25). Together they have 639 frames,
+385 with seats. The other 18 recordings (3,971 frames, 1,311 with seats) are for
+training. Every run in Table~\ref{table:ablation} kept both test recordings out of
+its training data. The bench recordings of November~26 are a second evaluation set
+(266 frames, 135 with seats). They are training data for every run from row~5 of
+Table~\ref{table:ablation} on, so their scores for those runs are upper bounds.
 
-\textit{Training details.}
-\TODO{Optimizer and schedule are in Sec.~\ref{sec:training}; here only what
-the run looked like: best epoch 27 of 30, GPU (RTX 4070 Ti), time per epoch, ADE
-memory-mapped cache (165\,s $\to$ 104\,s per epoch).}
+\textit{Training details.} The final model trained for 30 epochs
+(Section~\ref{sec:training}) on one RTX 4070 Ti GPU, at 165\,s per epoch and
+83\,min in all. The checkpoint with the lowest loss on the test recordings is kept
+(epoch 27). Choosing the epoch on the test set biases its scores slightly upward.
+Over the last ten epochs, peak hit on the test set ranged from 0.91 to 0.94, and
+the kept epoch scores 0.92.
 
-\textit{Metrics.}
-\TODO{Define each one formally: peak hit (share of seat frames whose arg-max pixel
-lies in a seat mask; the one the planner relies on), frame AUROC (frame max as a
-seat/no-seat score), pixel AP, best IoU (mask IoU at each model's best threshold),
-mean peak on seat and on empty frames, loss vs.\ zero (eval loss / loss of an
-all-zeros prediction). All against the auto-labels. Source: demos/compare\_ooal.py.}
+\textit{Metrics.} The planner uses only the place where the heatmap is highest, so
+the main metric scores that pixel. For frame $f$ with target $S_f$, prediction
+$\hat S_f$ and valid pixels $V_f$ (the loss mask of Eq.~\eqref{eq:loss}), let
+$\hat u_f=\arg\max_{u\in V_f}\hat S_f(u)$ and $m_f=\hat S_f(\hat u_f)$. Over the
+set $F_s$ of frames with a seat,
+\begin{equation}
+  \text{peak hit} = \frac{1}{|F_s|}\sum_{f\in F_s}\mathbf 1\bigl[S_f(\hat u_f)>0\bigr],
+  \label{eq:peakhit}
+\end{equation}
+which is the share of seat frames whose hottest pixel lies on a seat. The
+\textit{frame AUROC} is the probability that $m_f$ of a random seat frame exceeds
+$m_f$ of a random empty frame, with ties counting one half. It measures whether the
+height of the peak tells the two kinds of frame apart. Two pixel scores pool every
+valid pixel of the set, with the positives $P=\{u:S(u)>0\}$. The \textit{pixel AP}
+is the area under the curve of precision against recall of $\hat S$ as a seat
+detector. The \textit{best IoU} is
+$\max_t |\{\hat S>t\}\cap P|/|\{\hat S>t\}\cup P|$, the mask overlap at the
+threshold $t$ that suits each model best. All four scores are unchanged by any
+increasing rescaling of $\hat S$, so they are fair to OOAL, whose maps live on a
+different scale. The \textit{loss ratio} is the loss of Eq.~\eqref{eq:loss} over
+the set divided by that of predicting zero everywhere. A ratio below 1 is better
+than predicting no seat at all.
 
-\textit{Baselines.}
-\TODO{(1) OOAL~\cite{li2024ooal} released checkpoint, ``sit on'' channel, at
-224$\times$224 and 336$\times$588; (2) ours trained on Glide only; (3) all-zeros
-prediction (for loss vs.\ zero). Consider adding (4) COCO YOLO chair/couch/bench
-boxes as masks: the proposal's category-detector baseline, H1. Explain why the
-other proposal baselines (Grounding DINO, RoboPoint, VLM pointing) were dropped.}
+\textit{Baselines.} The first baseline is OOAL~\cite{li2024ooal}, the ``sit on''
+map of the released checkpoint. I run it at its native $224\times224$ input and at
+$336\times588$, which keeps the frame's aspect ratio and doubles the number of
+image patches, and resize its maps to the frame. The second is a category
+detector, the COCO YOLO26n~\cite{ultralytics2026} the backbone comes from. It keeps
+chair, couch and bench boxes with confidence $c\ge0.05$ and draws each as a pyramid
+of height $c$ that peaks at the box centre, the box analogue of the targets. This
+is the ``find a chair'' approach of the introduction. The labels also favour it,
+because the cross-check of Eq.~\eqref{eq:crosscheck} removed boxes this detector
+disagreed with. The third is my model trained on the Glide data alone. The proposal
+also named open-vocabulary detection and VLM pointing as baselines. I left them
+out, because the VLM is the teacher here, so scoring it against the labels it made
+would be circular, and neither runs at the camera's frame rate on the robot's
+hardware.
 
 \begin{table}[t]
-  \caption{\TODO{Recordings: scene, length, frames used, frames with seats,
-  split.}}\label{table:data}
+  \caption{Recordings by date and start time, with the usable forward-camera frames
+  after the label filters, the frames with at least one seat, and the split. Videos
+  are marked (v).}\label{table:data}
   \centering
+  \scriptsize
   \tableor{table_data}
 \end{table}
 
-\subsection{Comparison with OOAL on held-out recordings}\label{sec:main}
-% Rubric R-h (6 pts) applies to this and every following subsection: justify each
-% experiment, say whether it supports the hypothesis, explain, give implications.
-\TODO{Table~\ref{table:main}: peak hit 0.92 vs.\ 0.60--0.66, AUROC 0.98 vs.\
-0.78--0.84, pixel AP 0.68 vs.\ 0.25--0.26, best IoU 0.50 vs.\ 0.18 ([PREP] 4.1).
-Per recording (11-22: 0.89--0.90 vs.\ 0.61--0.69; 11-25: 0.95--0.98 vs.\
-0.57--0.59). Explain: OOAL points at the right object but faintly and also fires
-on floors and walls; viewpoint gap (AGD20K close-ups vs.\ walker height).
-Qualitative rows in Fig.~\ref{fig:qual}.}
+\subsection{Comparison on held-out recordings (H1)}\label{sec:main}
+Table~\ref{table:main} answers H1. On the 385 seat frames of the test recordings,
+the peak of my model's heatmap lands on a seat in 92\% of frames, against 60 to
+66\% for OOAL, and my model is ahead on every metric. Per recording, its peak hit
+is 0.89 in the unseen building (250 of 280 frames) and 0.98 in the classroom (103
+of 105). OOAL reaches 0.61 to 0.69 and 0.57 to 0.59. Fig.~\ref{fig:qual} shows
+that OOAL often masks the right object but with low confidence, with a mean peak of 0.21
+on seat frames at $336\times588$. It also responds to floors and walls, so its
+maximum often falls elsewhere, as in column~(b) of Fig.~\ref{fig:qual}. OOAL was
+trained on AGD20K, which holds close-up photos of objects being used. At the
+Glide's height, chairs are small, distant and seen from below. The larger input
+raises OOAL's peak hit from 0.60 to 0.66 but does not improve its masks. These findings support H1.
+On this viewpoint, a 5.4\,M-parameter head trained on automatic labels
+beats a pretrained affordance model.
+
+The category detector is a stronger baseline. Its boxes find 79\% of seat frames.
+Because it is either confident or silent, it separates seat frames from empty ones
+almost as well as my model (AUROC 0.95 vs.\ 0.98) and fires least on empty frames
+(mean peak 0.04 vs.\ 0.14). It falls behind where the seat is not a clear COCO
+object, such as the armchairs in the dark lounge (Fig.~\ref{fig:qual}a) and, most
+clearly, the benches of Section~\ref{sec:benches}. Its best IoU comes close to mine
+(0.45 vs.\ 0.50), although it only draws boxes. These results strengthen the argument that 
+affordance-based approaches may perform better than pure object detectors in
+use-cases like this.
 
 \begin{table}[t]
-  \caption{\TODO{Held-out recordings (639 frames): ours vs.\ OOAL.}}\label{table:main}
+  \caption{Test recordings (639 frames, 385 with a seat). Hit is the peak hit, the
+  share of seat frames whose hottest pixel is on a seat. AP and IoU are the pixel AP
+  and best IoU. Loss is the loss ratio to predicting zero, where lower is better.
+  The best value of each column is in bold.}\label{table:main}
   \centering
+  \footnotesize
+  \setlength{\tabcolsep}{3pt}
   \tableor{table_main}
 \end{table}
 
 \begin{figure*}[t]
   \centering
-  % Generated: crop of data/plots/compare_ooal_2026-12-04_with_ade_heatmap/
-  % validation_sheet.png, 3--4 rows (frame, target, ours, OOAL).
-  \figorbox{fig_qual}{\textwidth}{2.2in}
-  \caption{\TODO{Held-out frames: color image, auto-label target, our heatmap,
-  OOAL ``sit on''. Pick rows that show a hit, a non-standard seat, and a
-  failure.}}\label{fig:qual}
+  % Generated by demos/afford/main_results.py (fig_qual); frames pinned in QUAL_FRAMES.
+  \includegraphics{fig_qual}
+  \caption{Example frames (columns) with the auto-label target and each model's map
+  (rows). The YOLO box map draws each detected box as a pyramid that peaks at the
+  box centre with the box's confidence, as scored in Table~\ref{table:main}. The
+  cyan cross marks each map's peak.~(a)~Armchairs in the unseen atrium
+  lounge at night. My model's peak is on an armchair and OOAL's is on the floor.
+  (b)~Distant chairs in the classroom, which OOAL barely responds to. (c)~A wooden
+  bench built into a wall, which the detector does not see. This bench recording is
+  training data for my model.~(d)~An armchair at the frame's edge that the labels
+  missed. My model and the detector both find it and are both scored as false
+  positives.~(e)~A staircase, which my model marks as sittable although its label
+  is empty.}\label{fig:qual}
 \end{figure*}
 
-\subsection{What moved the numbers}\label{sec:ablation}
-\TODO{Table~\ref{table:ablation} from [PREP] 4.3 / [BEST]: lr sweep (peak hit
-0.84--0.87) $\to$ add 11-25 bags $\to$ bench bags + weighted YOLO check $\to$ ADE
-raw sit labels (never beat all-zeros: 0.0117 vs.\ 0.0077) $\to$ seat filter with
-flat targets (0.76) $\to$ seat filter with peaked targets (0.48, best AP/IoU)
-$\to$ half lr (same). Lesson: labels and target shape mattered more than
-architecture or learning rate. Caveat: evaluation sets differ between early runs;
-for the table, re-score all runs on the same held-out set if possible.}
+\subsection{What Changes Effected the Outcome (H2)}\label{sec:ablation}
+Table~\ref{table:ablation} lists the training runs in the order I made them, each
+rescored on the same test frames and labels. The most interesting observations
+are listed below.
+
+\textit{The learning rate did not matter.} Four rates from $3\times10^{-5}$ to
+$10^{-3}$ (row~1) end within 0.01 of each other, and halving the final rate
+(row~9) changes nothing.
+
+\textit{Head network capacity matters.} The first head was a single $3\times3$ convolution from the
+fused features to the output. Its peak was in the right place, but its maps were
+flat, with a mean peak of 0.42 on seat frames. Adding the hidden layer of
+Eq.~\eqref{eq:head} on the same data (rows 2 and~3) increaseed the peak hit from 0.86
+to 0.91 and reduced the loss ratio from 0.64 to 0.54.
+
+\textit{Robot data mattered most.} The rows that add Glide recordings affect the
+scores the most, but only where the new recordings resemble the test scene. The
+seven recordings of November~25 (row~4) are from the same evening as the test
+classroom and raise the pixel AP to 0.66. The bench recordings (row~5) raise the
+bench peak hit from 0.37 to 0.97 but leave the test set unchanged.
+
+\textit{Public data helped but requires adjustment.} With
+ADE-Affordance's ``sit'' labels (row~6), floors and beds become targets. The
+peak hit fell to 0.71 and the loss ratio rose to 1.32, which is worse than
+predicting no seat at all. Keeping only the seat classes of Section~\ref{sec:ade}
+recovered most of the loss (row~7). Giving the ADE targets the same peaked shape as
+the Glide targets (Eq.~\eqref{eq:target}, row~8) made the best model. Compared with
+the Glide-only model (row~5), the public data leaves the peak hit (0.92) and AUROC
+(0.98) unchanged and improves the masks, with the pixel AP rising from 0.62 to 0.68
+and the best IoU from 0.45 to 0.50. H2 is therefore partly supported. The public
+data makes the heatmap cover seats more completely on unseen recordings, but it
+does not find seats in more frames, and it costs accuracy on benches, as the next
+section shows.
 
 \begin{table}[t]
-  \caption{\TODO{Training runs in order: what changed and the held-out
-  result.}}\label{table:ablation}
+  \caption{Training runs in order, each scored on the test recordings, with columns
+  as in Table~\ref{table:main}. Bench is the peak hit on the bench recordings, which
+  are training data from row~5 on. Rows 1 to~5 use Glide data only. Ranges cover the
+  four learning rates of row~1.}\label{table:ablation}
   \centering
+  \scriptsize
+  \setlength{\tabcolsep}{2.5pt}
   \tableor{table_ablation}
 \end{table}
 
-\subsection{Built-in benches and the cost of public data}\label{sec:benches}
-\TODO{11-26 bench bags ([PREP] 4.2; training data, so an upper bound): Glide+ADE
-0.89 vs.\ Glide-only 0.97 peak hit; wooden wall benches 0.75 vs.\ 0.92; OOAL
-misses the curved steel pillar benches (0.45--0.66 vs.\ 1.00). Explain: ADE has
-few benches like these, and more than half of ADE-Affordance's benches are labeled
-``can't sit'' (TD-3). Implication for H1 (non-standard seats) and for using public
-data.}
+\subsection{Built-in benches}\label{sec:benches}
+Benches built into walls and around pillars are the seats an object detector is
+least likely to know, so they test the premise of H1 more directly than chairs do.
+Table~\ref{table:bench} gives the peak hit per bench recording. The COCO detector
+finds the seat in 30\% of these frames, and in only 1 of 29 on the second steel
+bench recording. OOAL does better at 0.76. It also beats my model as it was before
+it saw such benches, the run of row~4 (``Before''), which scores 0.37 on these
+unseen recordings. After training on them, my model finds 0.97 (Glide only) and
+0.89 (with ADE). These are training recordings, though, so the numbers show only
+that the model can learn the benches, not that it generalizes to new ones. The ADE
+data slightly reduced accuracy here, mostly on the long wooden wall benches (0.92 to 0.75).
+ADE has few benches like them, and more than half of ADE-Affordance's bench objects
+are labeled as not sittable. For a navigation aid, this is the main finding about
+non-standard seats. A model learns them from a few labeled walks, but not from
+category labels or public data.
+
+\begin{table}[t]
+  \caption{Peak hit on the bench recordings of November~26, with the number of
+  seat frames in brackets. Before is the run of Table~\ref{table:ablation} row~4,
+  which never saw these recordings. Glide and +ADE are rows 5 and~8, which were
+  trained on them.}\label{table:bench}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{3pt}
+  \tableor{table_bench}
+\end{table}
 
 \subsection{Live run on the Glide and runtime}\label{sec:live}
-\TODO{Dec 3: the full pipeline ran live on the robot's stream over Wi-Fi
-(relay $\to$ laptop $\to$ heatmap $\to$ BEV $\to$ navigation function $\to$ steering
-command, displayed, not sent to the wheels). Stills from a \texttt{link\_2026{-}12{-}03} clip
-in Fig.~\ref{fig:live}. Runtime: 14.3\,ms/frame on RTX 4070 Ti, 98\,ms on CPU
-(Ryzen 7 3800X) including pre/post-processing; cameras at 6\,fps; full viewer
-worker $\approx$3\,Hz. Answers proposal Q5.}
+On December~3 the whole pipeline ran live on the robot. The forward camera's color
+and depth, the odometry and the costmap streamed over Wi-Fi to a laptop. The laptop
+ran the model, the floor projection and the navigation function, and showed the
+steering command it sent (Fig.~\ref{fig:live}). In the run of Fig.~\ref{fig:live}, the person pushed the
+Glide down a hallway towards a group of armchairs. The command first turns towards
+them ($\omega=-0.60$\,rad/s, heading error $-40^\circ$), eases as the path lines up
+($-0.37$\,rad/s, $-21^\circ$), and is nearly straight on arrival ($+0.07$\,rad/s,
+$+4^\circ$, with 0.63\,m of cost-to-goal left). Over Wi-Fi the laptop received color
+frames at about 4\,Hz and produced plans at 1.0 to 1.6\,Hz.
+
+The model itself is not the bottleneck. It takes 13.8\,ms per $640\times360$ frame
+on the desktop GPU (RTX 4070 Ti) and 97\,ms on its CPU (Ryzen 7 3800X, 8 threads),
+including pre- and post-processing, which is well within the camera's 6\,fps. The
+live rate is set by the Wi-Fi link and by the projection and planning on the
+laptop.
 
 \begin{figure}[t]
   \centering
-  % Generated from a Dec 3 live clip (Drive "Planner Previews"), 2--3 stills.
-  \figorbox{fig_live}{\columnwidth}{1.6in}
-  \caption{\TODO{Live on the Glide (Dec 3): heatmap, BEV goal and the steering
-  command computed from the robot's own stream.}}\label{fig:live}
+  % Generated by demos/afford/main_results.py (fig_live) from the Dec 3 screen
+  % recording LIVE_CLIP (Drive "Planner Previews"); frames pinned in LIVE_FRAMES.
+  \includegraphics{fig_live}
+  \caption{Live on the Glide (December~3), three moments of one approach. The top
+  row shows the robot's color frame with the heatmap, with a cross at its peak. The
+  bottom row shows the navigation function's cost-to-goal $D$ around the robot,
+  brighter near a goal, with the robot in red and the commanded heading in blue. The
+  text gives the yaw-rate command, the heading error and $D$ at the
+  robot.}\label{fig:live}
 \end{figure}
 
 \subsection{Failure cases and limitations}\label{sec:limitations}
-\TODO{Failure modes with examples (Fig.~\ref{fig:fail}): stairs marked sittable
-(hallway frame 149, also seen in the CBF paper), tables/counters, dark or distant
-chairs, label errors the model learned. Limitations: metrics are against
-automatic labels (no hand-checked test set); two held-out recordings; indoor
-BU buildings only; no instruction conditioning, geometric check or user
-feedback; loop not closed on the wheels. Map to proposal questions Q1--Q5.}
+It is still up for debate whether stairs should be considered ``sittable'' for blind
+and severly vision-impairs users. Geometric checks (future work) could be used to
+isolate unsafe stairs from safe ones. For example, narrow stairwells should not be 
+considered places to rest in most cases as they pose a risk of collision with other
+people while seated. Wide staircases may provide a safer area to rest and could be 
+a valid option. In Fig.~\ref{fig:qual}~(e) the staircase is the hottest region of a
+frame labeled empty.
 
-\begin{figure}[t]
-  \centering
-  \figorbox{fig_fail}{\columnwidth}{1.3in}
-  \caption{\TODO{Failure cases: e.g.\ stairs, a table.}}\label{fig:fail}
-\end{figure}
+The model's peak misses the seat in 32 test frames, 30 of them in the unseen
+building. Most of these misses are of three kinds. The peak may be on a seat the
+labels left out, such as an ottoman or a chair next to the labeled ones. It may be
+on a low, flat object, such as cardboard boxes on the floor. Or it may lie just
+outside the outline of a labeled seat.
+
+The evaluation also has some limits. First, all scores are measured against automatic
+labels, so where the labels are wrong, the scores are wrong too.
+Fig.~\ref{fig:qual}~(d) is counted as a false positive although the model is right,
+and a hand-checked test set is needed to give absolute numbers. Second, the test
+set is two recordings from two buildings, indoors, each at one time of day. The
+results may not hold outdoors or in crowds. Third, the epoch was chosen on the test
+recordings (Section~\ref{sec:setup}).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{CONCLUSION AND FUTURE WORK}\label{sec:conclusions}
