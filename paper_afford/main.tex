@@ -276,15 +276,20 @@ it on recordings from the Glide itself.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{METHOD}\label{sec:method}
-% Rubric: R-e clearly explained, with your contributions; self-contained
-% equations; differences from the original papers (4 pts). R-f justified: each
-% step has a clear motivation; learning component (3 pts).
+% First pass (2026-12-11). Rubric: R-e clearly explained, with contributions,
+% self-contained equations, differences from the original papers (4 pts); R-f each
+% step motivated, learning component (3 pts). Every number is a code default used
+% by the best run (2026-12-04_with_ade_heatmap): src/model/{dataset,affordance,
+% train,bev}.py, src/nav/navfn.py, ../model-tests/qwen-autolabel/autolabel.py.
 
-\TODO{Overview paragraph walking through Fig.~\ref{fig:pipeline}: record
-$\rightarrow$ auto-label $\rightarrow$ peaked targets $\rightarrow$ train
-$\rightarrow$ heatmap $\rightarrow$ BEV goal $\rightarrow$ steering. Mark which
-stages are offline (labels) and which run on the robot's stream (model, BEV,
-planner).}
+The method has an offline half and an online half (Fig.~\ref{fig:pipeline}).
+Offline, frames recorded on the Glide are labeled by foundation models, the labels
+are checked against an object detector and turned into heatmap targets, and a small
+network is trained on them, together with filtered public data. Online, only that
+network runs: it turns each forward color frame into a sittability heatmap, the
+depth image projects the heatmap onto the floor, and a navigation function turns
+the projected seats into a steering command. The vision-language model never runs
+on the robot.
 
 \begin{figure*}[t]
   \centering
@@ -296,56 +301,134 @@ planner).}
 \end{figure*}
 
 \subsection{Problem statement}\label{sec:problem}
-\TODO{Define input/output: an RGB frame $I\in[0,1]^{H\times W\times 3}$ from the
-forward camera ($H\times W = 360\times640$); output a sittability map
-$\hat S\in[0,1]^{H\times W}$ whose high values lie on surfaces an adult can sit on.
-What ``sittable'' means operationally (the label definition: chairs, sofas,
-benches, stools, built-in benches; not floors, beds, tables). Why a dense map and
-not boxes (the BEV projection needs per-pixel goals; the peak must land on a seat).}
+The input is one color frame $\mathbf{x}\in{[0,1]}^{H\times W\times3}$ from the Glide's
+forward camera, $H\times W=360\times640$. The output is a sittability map
+$\hat S\in{[0,1]}^{H\times W}$ that is high on objects a person can sit on and
+low elsewhere. I define ``sittable'' by the label set the training uses: chairs,
+armchairs, sofas, stools and benches, including benches built into walls, and
+steps and stairs as a last resort. Floors, beds, tables and desks are not considered seats,
+although a person can physically sit on them, because a blind user guided to them
+would not expect them.
+
+The map is dense rather than a set of boxes for two reasons. First, the planner
+needs seats as places on the floor, and the depth image gives a 3-D point for
+every pixel, so a per-pixel score can be projected directly
+(Section~\ref{sec:bev}).
+Boxes would also bound objects unrelated to the sittable area such as a wall behind it.
+Second, a dense map allows for the model to simultaneously mark all pixels on the costmap while
+retaining the ability to keep sittable objects independent of each other even when they are directly
+next to each other (like many chairs lined up against a wall). The target shape
+(Section~\ref{sec:targets}) and the main metric (Section~\ref{sec:setup}) follow
+from this.
 
 \subsection{Automatic labels}\label{sec:labels}
-\TODO{Three stages, each with its motivation (R-f): (1) gate: the VLM's
-probability of ``yes'' to ``is anything here sittable?'', frames with
-$p_\text{sit}\ge0.3$ continue; (2) grounding: VLM returns label, box and point per
-object (up to 12); (3) SAM~2.1 turns box and point into a mask. Then the YOLO
-cross-check below. Label issues found and how each was handled ([PREP] 3.2,
-[TRACK]). State the difference from UAD (VLM labels whole objects in navigation
-frames, not parts in tabletop scenes). Material: ../model-tests/qwen-autolabel.}
+No frame was labeled by hand. Following UAD~\cite{tang2025uad}, I distill labels
+from foundation models offline, in three stages per frame.
 
-Each grounded box $b$ is kept if its combined score passes a threshold:
+\textit{VLM + Confidence Condition} A vision-language model, Qwen3.5~\cite{qwen2026} (9\,B parameters,
+4-bit weights, run locally), is asked whether anything in the frame could be sat on,
+``even remotely'', with ledges, low walls and steps listed as examples. The prompt
+is deliberately inclusive, so that the condition misses few seats (a cross-check is explained 
+below to further refine the results). Its answer is scored
+from the model's next-token distribution at the first answer token. With
+$P(\texttt{yes})$ and $P(\texttt{no})$ the summed probabilities of the tokens that
+read ``yes'' and ``no'' among the 20 most likely, which
+in general do not sum to one,
 \begin{equation}
-  s(b) = \frac{p_\text{sit} + w_c\, c_\text{YOLO}(b)}{1 + w_c} \ge 0.5,
+  p_\text{sit} = \frac{P(\texttt{yes})}{P(\texttt{yes}) + P(\texttt{no})},
+  \label{eq:psit}
+\end{equation}
+and frames with $p_\text{sit}\ge0.3$ go on to grounding. A short context added to
+both prompts says that the camera is low on a wheeled robot, that its own wheel may
+be in view, and that people are not seats. In early runs these were the two most common false
+positives.
+
+\textit{Grounding.} The same model is asked for every sittable object, with a
+short label, a box around the whole object and a point on its seat, as JSON with
+at most 12 objects. Tables and desks are excluded in the prompt.
+
+\textit{Masks.} SAM~2.1~\cite{ravi2024sam2} turns each box and point into a mask
+of the whole object. Whole objects are the target, rather than seat surfaces:
+the user needs to be brought within reach of the seat, and then finds it by
+touch.
+
+\textit{Detector cross-check.} The confidence condition gives one probability per frame, not per
+object, so a frame with one real chair can pass with a wrong second box. Each box $b$
+is therefore checked against a COCO-trained YOLO26n
+detector~\cite{ultralytics2026,lin2014coco} and kept as a seat if
+\begin{equation}
+  s(b) = \frac{p_\text{sit} + w_c\, c(b)}{1 + w_c} \ge 0.5,
   \label{eq:crosscheck}
 \end{equation}
-\TODO{Define $c_\text{YOLO}(b)$ (best COCO YOLO26n chair/couch/bench confidence
-overlapping $b$; check the IoU rule in \texttt{dataset.combined\_score}),
-$w_c=0.8$ for chairs, $0.5$ for benches, and $s=p_\text{sit}$ for kinds COCO has
-no class for. Why weighted: with $w=1$ only 135 of 765 bench boxes survived, 411
-with the weights (PP-10).}
+where $c(b)$ is the confidence of the best COCO chair, couch or bench detection that
+overlaps $b$ with an intersection over union of at least $0.3$ (zero if there is
+none) and $w_c$ weights the detector for the box's label $c$. COCO has no class for
+built-in benches, so the detector often misses them; with equal weights
+($w_c=1$), only 135 of 765 bench boxes remained. I set $w_c=0.5$ for benches and
+$0.8$ for every other seat label. $w_c<0.5$ included many non-sittable objects. Labels COCO has no class for
+(stools, steps, stairs) keep $s(b)=p_\text{sit}$. Boxes that fail the check, or
+whose label is not one of the seat labels of Section~\ref{sec:problem} (for example
+wheelchairs and ledges), are not treated as background: they are left out of the
+loss (Section~\ref{sec:training}).
+
+\textit{Frame filters.} Reviewing the labels showed four failure patterns, and
+frames that match these patterns are left out. 
+
+\begin{itemize}
+  \item Empty frames with an uncertain sit probably ($0.2\le p_\text{sit}<0.6$) 
+  \item frames where grounding returned a regular row of 
+    near-identical boxes, a looping failure on rows of chairs, or hit the 12-object
+    limit, so that seats are missing
+  \item frames with two boxes for the same object (intersection over union above $0.9$)
+\end{itemize}
+After filtering, roughly $\sim4,600$ Glide frames remain.
+% TODO(author): a figure with one frame through gate -> boxes -> masks -> target
+% would help here (data/plots/label_review/).
 
 \subsection{Peaked heatmap targets}\label{sec:targets}
-For object masks $M_1,\dots,M_K$ of a frame, the target is
+For the seat masks $M_1,\dots,M_K$ of a frame, the target is
 \begin{equation}
   S(u) = \max_k \frac{d_k(u)}{\max_{u'} d_k(u')},
   \label{eq:target}
 \end{equation}
 where $d_k(u)$ is the Euclidean distance from pixel $u$ to the nearest pixel
-outside $M_k$ (zero outside the mask).
-\TODO{Motivation: every object peaks at 1 whatever its size; the max keeps touching
-chairs as separate peaks; the peak is what the planner uses. Relation to
-center-heatmap detectors~\cite{zhou2019centernet}. Evidence: flat 0/1 targets on
-the same data trained much worse (loss vs.\ zero 0.76 vs.\ 0.48).}
+outside $M_k$, which is zero outside the mask. Each object therefore rises from 0 at
+its outline to 1 at its most interior point, whatever its size. The maximum over
+objects keeps chairs that touch as separate peaks, where a sum would merge them and
+exceed 1. Frames without seats have $S=0$. Like the centre heatmaps of keypoint
+detectors~\cite{zhou2019centernet}, the target says where an object is most surely
+an object, which is what the peak of the prediction needs to find. A flat target
+($S=1$ inside every mask) tells the network to reproduce exact outlines, which
+the automatic masks do not give reliably. Ablation showed that on the same data it trained much
+worse (Section~\ref{sec:ablation}).
 
 \subsection{Model}\label{sec:model}
-\TODO{AffordGlide: frozen YOLO26n backbone~\cite{ultralytics2026}; P3, P4, P5
-(strides 8, 16, 32) each through a 1$\times$1 conv to 256 channels, P4 and P5
-upsampled to P3 and concatenated (768 ch), 3$\times$3 conv, SiLU, 3$\times$3 conv
-to one channel, bilinear $\times$8 upsampling; 5.43\,M trainable parameters. Input
-padded to a multiple of 32 (640$\times$384). Write the head as an equation or show
-it in Fig.~\ref{fig:arch}. Justify: frozen detector features already respond to
-furniture, small head trains on a few thousand frames, runs in real time.
-Difference from YOLOA: no LLM adapter, dense output. Verify the numbers against
-src/model/affordance.py.}
+The network (Fig.~\ref{fig:arch}) is a small head on a frozen object detector.
+The detector is YOLO26n~\cite{ultralytics2026}, pretrained on COCO, whose classes
+include chairs, couches and benches, so its features already respond to most
+seats. Its neck produces feature maps $F_3$, $F_4$ and $F_5$ at strides 8, 16 and
+32 with 64, 128 and 256 channels, combining fine detail with wider
+context~\cite{lin2017fpn}. The head brings each to 256 channels with a
+$1\times1$ convolution $W_i$, upsamples $F_4$ and $F_5$ to the resolution of $F_3$
+(nearest neighbour, $U_2$ and $U_4$) and concatenates them:
+\begin{gather}
+  Z = \bigl[\,W_3F_3,\; U_2(W_4F_4),\; U_4(W_5F_5)\,\bigr]
+    \in\mathbb R^{768\times\frac H8\times\frac W8},\label{eq:fuse}\\
+  \hat S = \mathcal U_8\bigl(K_2 * \operatorname{SiLU}(K_1 * Z)\bigr),\label{eq:head}
+\end{gather}
+where $K_1$ is a $3\times3$ convolution with 768 output channels, $K_2$ a
+$3\times3$ convolution to one channel, and $\mathcal U_8$ bilinear upsampling back
+to the input size. The head has 5.43\,M trainable parameters, almost all in $K_1$;
+the backbone's are not trained. The frame is padded from $640\times360$ to
+$640\times384$, a multiple of the largest stride. The output is not passed
+through a sigmoid during training; at test time it is clipped to $[0,1]$.
+
+Freezing the backbone keeps the number of trained parameters small enough for a
+few thousand automatically labeled frames, and keeps the network as fast as the
+detector it is built on. The design follows YOLOA~\cite{yoloa2025}, which adds an
+affordance branch to a YOLO detector, with two differences: the output is a dense
+map instead of boxes, and no language model is involved in training, which UAD's
+recipe has already moved to the labeling step.
 
 \begin{figure}[t]
   \centering
@@ -355,34 +438,80 @@ src/model/affordance.py.}
   head.}}\label{fig:arch}
 \end{figure}
 
-The head is trained with the mean squared error over the real (unpadded) pixels
-$\Omega$ of each image:
+\subsection{Public data: ADE-Affordance with a seat filter}\label{sec:ade}
+The Glide recordings come from a handful of buildings. To add variety, I also
+train on ADE20K~\cite{zhou2017ade20k}, whose scenes ADE-Affordance~\cite{chuang2018ade_affordance}
+labels object by object for whether a person can sit on, run on or grasp them; I
+use the $\sim10,000$ images that have these labels. I later discovered that I could not use the 
+dataset as it is out-of-the-box because the ``sittable'' labels include objects that the Glide
+model should not consider sittable such as floors, grass, and rugs.
+With these labels as targets the model never did
+better than predicting no seats at all (Section~\ref{sec:ablation}). I therefore
+keep an object labeled sittable only if its ADE20K class is one of 33 seat classes
+(chairs of all kinds, armchairs, sofas, benches, stools, ottomans, bleachers,
+steps and stairs), matching Section~\ref{sec:problem}, and build peaked
+targets~\eqref{eq:target} from the remaining instances as for the Glide frames.
+Images are resized to $640\times360$.
+% VERIFY(author): ADE-Affordance's relationship files mark sittable objects with
+% value 6; check the paper's label scheme before describing it further.
+
+\subsection{Training}\label{sec:training}
+The loss is the mean squared error over the valid pixels of a batch,
 \begin{equation}
-  \mathcal L = \frac{1}{|\Omega|}\sum_{u\in\Omega}\bigl(\hat S(u)-S(u)\bigr)^2.
+  \mathcal L = \frac{\sum_{u} v(u)\,{\bigl(\hat S(u)-S(u)\bigr)}^2}{\sum_u v(u)},
   \label{eq:loss}
 \end{equation}
-\TODO{Check against train.py (sigmoid or raw output? per-batch or per-image
-mean?). Mention the class balance: each epoch uses all seat frames plus an equal
-random draw of empty frames.}
+summed over the images of the batch, where the mask $v(u)\in\{0,1\}$ is 0 on the
+padding and inside the boxes that failed the checks of Section~\ref{sec:labels}.
+Leaving those boxes out, rather than labeling them 0, keeps an uncertain chair
+from teaching the network that chairs are background.
 
-\subsection{Public data: ADE-Affordance with a seat filter}\label{sec:ade}
-\TODO{ADE-Affordance~\cite{chuang2018ade_affordance} labels every ADE20K object
-for sit/run/grasp. Problem found (TD-4): floors, beds, grass, rugs are labeled
-sittable; bed and floor are 53\% of sit-labeled pixels, chairs/sofas/other seats
-$\approx$23\%. Fix: keep a sit-labeled object only if its ADE20K class is one of
-33 seat classes, then build peaked targets~\eqref{eq:target} as for the Glide.
-Motivation: match the label definition to the task (Sec.~\ref{sec:problem}).
-Optional figure: ADE masks before/after the filter (data/plots/ade/).}
+Most recorded frames contain no seat, so each epoch uses every training frame with
+a seat, an equal number of frames without one drawn at random, and all ADE training
+images, shuffled together. Glide frames are mirrored left to right with
+probability $0.5$. I train the head with AdamW (learning rate $10^{-4}$, weight
+decay $10^{-4}$, batch size 8) for 30 epochs, and keep the epoch with the lowest
+loss on the held-out Glide recordings (Section~\ref{sec:setup}).
 
 \subsection{From heatmap to a navigation goal}\label{sec:bev}
-\TODO{Short (the planner is not the learning part): lift pixels with the aligned depth, RANSAC floor plane,
-bird's-eye grid of 5\,cm cells, keep the max score per cell, cells above a
-threshold become seat cells; seats stay obstacles and the goal is free floor
-within reach. Navigation function~\cite{rimon1992navfn} by multi-source Dijkstra,
-steer down its gradient, output a yaw-rate Twist. Material: src/model/bev.py,
-src/nav/navfn.py, [PREP] 3.6.}
+The heatmap becomes a goal for the planner in three steps.
 
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\textit{Projection.} The depth image is registered to the color image, so each
+pixel $(u_x,u_y)$ with depth $z$ gives a point $P=z\,K^{-1}{[u_x,u_y,1]}^\top$ in
+the camera frame, with intrinsics $K$. The floor is projected using RANSAC fitted to 
+these points to generate the plane. I accept the fit if it puts the camera 0.55 to 0.85\,m
+above the floor and otherwise use the nominal pose (0.67\,m high, measured on the
+recordings). Points up to 2\,m above the floor are binned into a bird's-eye grid
+of 5\,cm cells (the resolution of the Glide's costmap) and each cell keeps the
+highest score among its points (Fig.~\ref{fig:teaser-bev}).
+
+\textit{Goal region.} With the robot's odometry pose, the grid is moved into the
+local costmap, and cells scoring at least $0.6$ become seat cells $\mathcal S$.
+The person wants to sit on the seat, not to walk into it, so seat cells are
+obstacles, and the goal region $\mathcal G$ is the free cells within 1\,m of a seat
+cell, measured through any cells, so that a seat can be reached across the corner
+of a table (Fig.~\ref{fig:teaser-goal}).
+
+\textit{Navigation function.} A multi-source Dijkstra search from $\mathcal G$
+gives every cell $n$ its cost to the goal,
+\begin{equation}
+  D(n) = \min_{n=n_0,\dots,n_m\in\mathcal G}\;\sum_{i=0}^{m-1}
+    \delta\,\lVert n_{i+1}-n_i\rVert\,\frac{c(n_i)+c(n_{i+1})}{2},
+  \label{eq:navfn}
+\end{equation}
+over 8-connected paths, with cell size $\delta=0.05$\,m and step distances of 1 or
+$\sqrt2$ cells. The cell cost is $c=1+4\,o/100$ for costmap occupancy
+$0\le o<99$, so the path keeps away from obstacles when there is room, and is
+infinite on obstacles and seat cells (potential-based). Unknown cells are considered free. 
+$D$ has no local minima. Every reachable cell outside $\mathcal G$ has a neighbour with a
+lower value, so following $-\nabla D$ always reaches the goal region, which
+is the property of a navigation function~\cite{rimon1992navfn}. The robot aims at
+the point $0.8$\,m along this path and turns towards it with yaw rate
+$\omega=\operatorname{clip}(e,-0.6,0.6)$\,rad/s, where $e$ is the heading error
+in radians and $0.6$\,rad/s is the limit of the Glide's differential steering.
+The person's walking speed is considered outside of our control.
+
+%%%%
 \section{RESULTS}\label{sec:results}
 
 \subsection{Experimental setup}\label{sec:setup}
@@ -413,8 +542,8 @@ not in training) and an 11-25 classroom. Which recordings are which. The 11-26
 bench bags are in training, so their numbers are an upper bound.}
 
 \textit{Training details.}
-\TODO{lr $10^{-4}$, batch 8, 30 epochs, optimizer (check train.py), checkpoint with
-lowest Glide validation loss (epoch 27), GPU (RTX 4070 Ti), time per epoch, ADE
+\TODO{Optimizer and schedule are in Sec.~\ref{sec:training}; here only what
+the run looked like: best epoch 27 of 30, GPU (RTX 4070 Ti), time per epoch, ADE
 memory-mapped cache (165\,s $\to$ 104\,s per epoch).}
 
 \textit{Metrics.}
