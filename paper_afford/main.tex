@@ -402,13 +402,13 @@ After filtering, roughly $\sim4,600$ Glide frames remain.
 % would help here (data/plots/label_review/).
 
 \subsection{Peaked heatmap targets}\label{sec:targets}
-For the seat masks $M_1,\dots,M_K$ of a frame, the target is
+For the seat masks $M_1,\dots,M_J$ of a frame, the target is
 \begin{equation}
-  S(u) = \max_k \frac{d_k(u)}{\max_{u'} d_k(u')},
+  S(u) = \max_j \frac{d_j(u)}{\max_{u'} d_j(u')},
   \label{eq:target}
 \end{equation}
-where $d_k(u)$ is the Euclidean distance from pixel $u$ to the nearest pixel
-outside $M_k$, which is zero outside the mask. Each object therefore rises from 0 at
+where $d_j(u)$ is the Euclidean distance from pixel $u$ to the nearest pixel
+outside $M_j$, which is zero outside the mask. Each object therefore rises from 0 at
 its outline to 1 at its most interior point, whatever its size. The maximum over
 objects keeps chairs that touch as separate peaks, where a sum would merge them and
 exceed 1. Frames without seats have $S=0$. Like the centre heatmaps of keypoint
@@ -430,11 +430,11 @@ $1\times1$ convolution $W_i$, upsamples $F_4$ and $F_5$ to the resolution of $F_
 \begin{gather}
   Z = \bigl[\,W_3F_3,\; U_2(W_4F_4),\; U_4(W_5F_5)\,\bigr]
     \in\mathbb R^{768\times\frac H8\times\frac W8},\label{eq:fuse}\\
-  \hat S = \mathcal U_8\bigl(K_2 * \operatorname{SiLU}(K_1 * Z)\bigr),\label{eq:head}
+  \hat S = \mathcal U_8\bigl(C_2 * \operatorname{SiLU}(C_1 * Z)\bigr),\label{eq:head}
 \end{gather}
-where $K_1$ is a $3\times3$ convolution with 768 output channels, $K_2$ a
+where $C_1$ is a $3\times3$ convolution with 768 output channels, $C_2$ a
 $3\times3$ convolution to one channel, and $\mathcal U_8$ bilinear upsampling back
-to the input size. The head has 5.43\,M trainable parameters, almost all in $K_1$;
+to the input size. The head has 5.43\,M trainable parameters, almost all in $C_1$;
 the backbone's are not trained. The frame is padded from $640\times360$ to
 $640\times384$, a multiple of the largest stride. The output is not passed
 through a sigmoid during training; at test time it is clipped to $[0,1]$.
