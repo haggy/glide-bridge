@@ -799,23 +799,58 @@ recordings (Section~\ref{sec:setup}).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{CONCLUSION AND FUTURE WORK}\label{sec:conclusions}
+% Draft (2026-12-12). Numbers as in Section V (figures_afford/results.json).
 
-\TODO{R-i Conclusion (2 pts): summarize the main points: auto-labels from
-foundation models train a small real-time model that beats OOAL on the robot's
-view; label definition and target shape decide whether public data helps; the
-pipeline ran live on the Glide. Whether H1 and H2 (Sec.~\ref{sec:intro}) held;
-the geometric check and user feedback were not tested.}
+A real-time affordance-based model was shown to be highly effective at locating areas
+to rest and guiding users to them in both simulation and on the real Glide platform.
+A sittability model was trained specifically for the Glide from the robot's recordings, with labels
+distilled offline and curated via an auto-labeling pipeline. The model is a 5.4\,M-parameter 
+head on a frozen YOLO26n backbone + neck. On two held-out recordings its heatmap peak lands 
+on a seat in 92\% of the frames that contain one, against 60 to 66\% 
+for the pretrained OOAL affordance model and 79\%
+for a COCO chair, couch and bench detector, and it runs in 14\,ms per frame. This
+supports H1. A small model trained on the robot's viewpoint finds seats more
+reliably than a pretrained affordance model.
 
-\TODO{R-j Future work (3 pts), pick the most interesting ([PREP] 5): close the
-loop with differential steering and a person at the handle; geometric check from
-depth (H2); instruction conditioning and per-user seat height (H3); hand-checked
-test set and outside data (CODa, OpenLORIS); non-standard seats (ledges, steps)
-and multi-frame heat fusion; Aria glasses as a user-centric camera; simulation
-built from the measured camera pose.}
+H2 is only partly supported. Public affordance data made the heatmaps cover seats
+more completely on unseen recordings (pixel AP 0.62 to 0.68), but it did not find
+seats in more frames and it lowered accuracy on built-in benches. It also helped
+only after its labels were matched to the task. With ADE-Affordance's ``sit''
+labels, which include floors and beds, the model did worse than predicting no seats
+at all. 
+Recordings from the robot, the label definition and the shape of the target moved the results far more than the
+learning rate did. Built-in benches show this most clearly. Neither the category
+detector nor the model before it found them. A few recorded walks 
+past the benches were enough to learn them.
+
+The whole pipeline, from the camera through the heatmap, the floor projection and
+the navigation function to a steering command, ran live through the Glide.
+
+The most important next step is to fully integrate an accurate costmap from the glide where
+the graph is not mostly free cells. Further investigation is necessary to determine the 
+root cause of why the Glide is producing such empty costmaps on its own.
+
+Having the Glide search for places to rest should be switchable, ideally enabled and disabled
+via voice commands. The Glide handle supports audio input and output through its embedded 
+microphone and speaker so this would be a matter of introducing a voice-to-instruction model
+and conditioning the sittability model activation based on that result. By default, searching
+for a seat should be disabled and only enabled when a request from the user is observed 
+(ex. ``I need to sit''). An initial step towards that capability, with a much smaller scope,
+would be to make it switchable via the on-handle buttons. A specific button sequence is entered, an audio
+cue is sent to the user (ex. ``Searching for a seat''), and the sittability pipeline is enabled
+to locate a seat and guide the user to it.
+
+Improving safety is an onboing priority. Stairs are a complicated seating option and being led to
+a staircase could be a hazard for a blind user. Stairs may become a separate seating class,
+with its own geometric check on the depth image where the height, slope, and area of a
+candidate surface is evaluated. It could then reject stairs that are hazardous. The same check could take the user's
+preferred seat height so the request ``I need to sit'' is tailored to the individual user.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section*{ACKNOWLEDGMENT}
-\TODO{Optional: the lab, Glidance, anyone who helped with recordings or the robot.}
+I am grateful to Alan Nguyen for his contributions to the simulation environments used to more rigorously evaluate
+my model and help drive future improvements. I also thank Professor Eshed Ohn-Bar for the opportunity to
+work with the Glide platform.
 
 \addtolength{\textheight}{-0cm}  % balance the last page's columns by hand at the end
 
