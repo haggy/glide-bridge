@@ -71,8 +71,9 @@ such as the Glide, which the user pushes while it steers around obstacles. Findi
 a place to rest is difficult without sight. Asking the Glide to find a specific object (like a chair) 
 is not ideal since object detection models will
 hyperfixate on the object's class and ignore other objects where the user could also
-rest, such as a bench or large stairway. Instead, the user should be able to share
-a need (``I need to sit'') and the model should identify areas that \textit{afford}
+rest, such as a bench or large stairway. A blind user does not know what types of seating are available 
+if the environment is not well known or subject to change. Instead, the user should be able to share
+a need (``I need to sit'') and the model should identify areas in the environment that \textit{afford}
 the ability to sit on them.
 
 I train a lightweight affordance-based model that predicts a sittability heatmap from the Glide's
@@ -103,8 +104,8 @@ finds obstacles, and steers to lead the person around them. Avoiding obstacles i
 not all a person needs on the way, though. Someone who is tired or waiting needs
 somewhere to sit, and without sight a seat is hard to find. Rest areas can be anywhere in
 the room, and searching for it by touch is error-prone and comes with the risk of collisions
-with people and other objects. It also requires the user to exert even more energy
-while finding the place to rest.
+with people and other objects. A trial-and-error approach to locating seats causes the user 
+to exert even more energy while attempting to find a place to rest.
 
 The request is a need, not an object. Today's guidance systems treat seating as an
 object category: the Glide can guide its user to named targets such as an open
