@@ -1027,18 +1027,26 @@ def table_ablation(out: Path, sc: dict[str, dict[str, object]]) -> dict[str, obj
         else:
             rows.append((r.change, [r.name]))
 
-    def rng(names: list[str], k: str, src: dict[str, dict]) -> str:
+    # Best value of each column at the printed precision: highest, except the loss ratio.
+    cols = [("peak_hit", v, max), ("pixel_ap", v, max), ("best_iou", v, max),
+            ("loss_vs_zero", v, min), ("peak_hit", b, max)]
+    best = [round(pick(src[n][k] for r in RUNS for n in [r.name]), 2)
+            for k, src, pick in cols]
+
+    def rng(names: list[str], c: int) -> str:
+        """The row's value (range over a sweep), bold if it reaches the column's best."""
+        k, src, pick = cols[c]
         xs = [src[n][k] for n in names]
         lo, hi = _f2(min(xs)), _f2(max(xs))
-        return lo if lo == hi else f"{lo}--{hi}"
+        txt = lo if lo == hi else f"{lo}--{hi}"
+        return f"\\textbf{{{txt}}}" if round(pick(xs), 2) == best[c] else txt
 
     lines = [r"\begin{tabular}{@{}r@{\ }lccccc@{}}", r"\toprule",
              r" & Change & Hit & AP & IoU & Loss & Bench \\", r"\midrule"]
     info = []
     for k, (change, names) in enumerate(rows, 1):
-        lines.append(f"{k} & {change} & {rng(names, 'peak_hit', v)} & "
-                     f"{rng(names, 'pixel_ap', v)} & {rng(names, 'best_iou', v)} & "
-                     f"{rng(names, 'loss_vs_zero', v)} & {rng(names, 'peak_hit', b)} \\\\")
+        lines.append(f"{k} & {change} & " + " & ".join(rng(names, c) for c in range(5))
+                     + r" \\")
         info.append({"row": k, "runs": names,
                      **{f"val_{m}": [round(v[n][m], 3) for n in names]
                         for m in ("peak_hit", "pixel_ap", "best_iou", "loss_vs_zero",
