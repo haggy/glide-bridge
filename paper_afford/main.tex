@@ -342,11 +342,14 @@ from foundation models offline, in three stages per frame.
 4-bit weights, run locally), is asked whether anything in the frame could be sat on,
 ``even remotely'', with ledges, low walls and steps listed as examples. The prompt
 is deliberately inclusive, so that the condition misses few seats (a cross-check is explained 
-below to further refine the results). Its answer is scored
-from the model's next-token distribution at the first answer token. With
-$P(\texttt{yes})$ and $P(\texttt{no})$ the summed probabilities of the tokens that
-read ``yes'' and ``no'' among the 20 most likely, which
-in general do not sum to one,
+below to further refine the results). Rather than keep only the model's yes or no
+answer, I measure how confident it is in each. A language model writes its answer one
+word piece (token) at a time, and before each one it assigns a probability to every
+possible token. At the first word of the answer, $P(\texttt{yes})$ is the total
+probability of tokens that read ``yes'' (such as ``yes'' and ``Yes''), taken from the
+20 most likely, and $P(\texttt{no})$ is the same for ``no''. The rest of the
+probability goes to other tokens, so the two do not sum to one in general.
+Normalizing them gives
 \begin{equation}
   p_\text{sit} = \frac{P(\texttt{yes})}{P(\texttt{yes}) + P(\texttt{no})},
   \label{eq:psit}
