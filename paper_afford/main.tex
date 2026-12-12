@@ -63,34 +63,116 @@ for a Robotic Mobility Aid
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \begin{abstract}
-\TODO{Rubric: concise; problem, contribution, results (2 pts). One paragraph,
-~150--200 words. Suggested beats: (1) BLV users need places to rest; the request
-is a function (``I need to sit''), not an object. (2) Sittability is an
-affordance. (3) What was built: auto-labels distilled from a VLM + SAM on the
-Glide's own camera, a 5.4\,M-parameter heatmap head on a frozen YOLO26n backbone,
-ADE-Affordance with a seat-class filter; the heatmap drives a goal for a
-navigation function. (4) Headline numbers on held-out recordings: peak hit 0.92
-vs.\ 0.60--0.66 for OOAL, pixel AP 0.68 vs.\ 0.25, 14\,ms/frame on GPU; ran live
-on the Glide (Dec 3). (5) Main lesson: label definition matters more than
-architecture.}
+% First draft (2026-12-11). Numbers: [PREP] 4.1, 4.3, 4.4 and [BEST]; re-check them
+% against the generated tables once demos/afford/main_results.py exists.
+People who are blind or have low vision can now travel with robotic mobility aids
+such as the Glide, which the user pushes while it steers around obstacles. Finding
+a place to rest is difficult without sight. Asking the Glide to find a specific object (like a chair) 
+is not ideal since object detection models will
+hyperfixate on the object's class and ignore other objects where the user could also
+rest, such as a bench or large stairway. Instead, the user should be able to request
+a need (``I need to sit'') and the model should identify areas that \textit{afford}
+the ability to sit on them.
+
+I train a lightweight affordance-based model that predicts a sittability heatmap from the Glide's
+forward camera. Glide recordings are preprocessed, labeled, and masked by an auto-label
+pipeline consisting of a vision-language model deciding which objects are sittable, SAM model 
+draws their masks, and an object detector cross-checks them. The affordance model is a small head
+on a frozen YOLO26n backbone, trained on recordings from the Glide and on public
+ADE-Affordance images.
+
+On two held-out recordings, the hottest pixel of the heatmap lands on a seat in
+92\% of the frames that contain one, against 60 to 66\% for the pretrained OOAL
+affordance model, at 14\,ms per frame on a GPU\@. The public data helped only after
+its labels were filtered because by default ADE-Affordance marks floors and beds as sittable, and
+with those labels, the model did worse than predicting no seats at all. The complete
+pipeline, from camera to steering command, was run live via integrations between 
+a laptop computer (running the model) and the Glide (streamed sensor data and receiving commands).
 \end{abstract}
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{INTRODUCTION}\label{sec:intro}
+% First draft (2026-12-11). Sources: [PROP] Introduction and Related Work,
+% [PREP] sections 2 and 5.
 
-\TODO{R-a Motivation (3 pts). BLV users and the Glide~\cite{glidance2026} (Fig.~\ref{fig:glide}); finding
-a place to rest is hard without sight; Glide today guides to named targets
-(chair); BlindPilot~\cite{kayukawa2020blindpilot} also treats seats as an object
-category. A false seat is the costliest error: the goal is to bring the user
-within safe reaching distance of a real seat, then they explore by touch.
-Material: [PROP] Introduction; [PREP] section 2.}
+People who are blind or have low vision travel with a cane, a guide dog, or,
+increasingly, a robotic aid. The Glide~\cite{glidance2026} (Fig.~\ref{fig:glide})
+is a wheeled guide that the user pushes like a walker. It carries RGB-D cameras,
+finds obstacles, and steers to lead the person around them. Avoiding obstacles is
+not all a person needs on the way, though. Someone who is tired or waiting needs
+somewhere to sit, and without sight a seat is hard to find. Rest areas can be anywhere in
+the room, and searching for it by touch is error-prone and comes with the risk of collisions
+with people and other objects. It also requires the user to exert even more energy
+while finding the place to rest.
 
-\TODO{R-b Background (2 pts). Affordance (Gibson~\cite{gibson1979ecological});
-sittability is body-relative (Mark~\cite{mark1987eyeheight}); affordance
-vs.\ functionality (Zhu and Zhu~\cite{zhu2026affordance}): a low wall offers
-sitting without that being its function. Most learned affordance work is
-tabletop manipulation; public ``sit'' labels exist (ADE-Affordance) but from
-eye-height photos. Keep this short: Related Work does the detail.}
+The request is a need, not an object. Today's guidance systems treat seating as an
+object category: the Glide can guide its user to named targets such as an open
+chair~\cite{glidance2026}, and BlindPilot~\cite{kayukawa2020blindpilot} leads blind
+users to empty chairs found with an object detector. Many places to sit are not
+chairs, however. Sofas, stools, benches built into walls and pillars,
+and in more extreme cases stairs, are all places a user can rest
+while a table, or a counter of a similar shape does not.
+The errors also do not cost the same. A missed seat means walking a little
+further, but a false one can lead the person to sit where nothing will hold them.
+The goal is therefore to bring the user within safe reaching distance of a real
+seat and from there they find it by touch. This is a very familiar user experience for
+someone who is blind or highly visually impaired.
+
+Gibson called what the environment offers an agent an
+\emph{affordance}~\cite{gibson1979ecological}, and sitting is a classic example.
+Whether a surface can be sat on depends on multiple factors like shape and geometry 
+relative to the user, not on its name~\cite{mark1987eyeheight}. Zhu and
+Zhu~\cite{zhu2026affordance} separate affordance from functionality. What an object
+was designed for, like a low wall, offers sitting although seating is not its function.
+Most learned affordance models, however, are built for tabletop
+manipulation~\cite{tang2025uad,yuan2024robopoint,li2025affgrasp} and lane-keeping. Those that do
+cover sitting, such as OOAL~\cite{li2024ooal} and
+ADE-Affordance~\cite{chuang2018ade_affordance}, learn it from photos taken close up
+or at eye height. The Glide's forward camera sits at the handle, about 0.67\,m
+above the floor, and looks ahead from a moving walker. Existing models also strive for
+generalizability over precision and reliability which is not acceptable when guiding
+blind users.
+
+My model learns sittability from the robot's own camera
+(Fig.~\ref{fig:teaser}) and specifically focuses on the needs of a blind user. 
+The primary training and test images come from recordings of the Glide
+pushed around the university campus. Following UAD~\cite{tang2025uad}, I distill
+the labels from a VLM offline. A vision-language
+model~\cite{qwen2026} decides whether a frame contains anything sittable and where,
+SAM~2~\cite{ravi2024sam2} turns each result into a mask, and a COCO
+detector~\cite{lin2014coco} cross-checks it. Each mask becomes a heatmap that peaks
+at the centre of the seat. The learned part of the system is a small head on a
+frozen YOLO26n backbone~\cite{ultralytics2026}, trained on these targets to
+predict a sittability heatmap from one color image. No language model runs on the
+robot. The heatmap is projected with the depth image onto the floor, and its seats
+become the goal of a navigation function that gives the steering command.
+
+% TODO(author): the proposal's H1 compared against a category detector ("chair.
+% bench."). If the COCO YOLO baseline is added (Sec. IV-A), name it in H1 again.
+The experiments test two hypotheses:
+\begin{itemize}
+\item[\textbf{H1}] A small model trained on automatic labels from the robot's own
+  viewpoint finds seats more reliably than a pretrained open-vocabulary affordance
+  model.
+\item[\textbf{H2}] Public affordance data improves the generalizability of the model
+\end{itemize}
+
+The contributions of this paper are:
+\begin{itemize}
+\item a real-time affordance-based model purpose-built for the Glide platform that greatly extends
+  its capabilities to assist users with finding places to rest, reliably and safely.
+\item a suite of diagnostic and demonstration tooling specifically for the Glide that
+  allows us to design, deploy, troubleshoot, and iterate quickly on platform improvements
+\item a labeling pipeline that turns a robot's recordings into sittability
+  targets with no hand labeling
+\item live runs of the entire pipeline, from the Glide RGB-D camera inputs to the
+  steering command output
+\end{itemize}
+
+Section~\ref{sec:related} reviews related work and Section~\ref{sec:method}
+describes the labels, the model and the projection to a navigation goal.
+Section~\ref{sec:results} evaluates the model on held-out recordings and on the
+robot, and Section~\ref{sec:conclusions} concludes.
 
 \begin{figure}[t]
   \centering
@@ -112,31 +194,6 @@ eye-height photos. Keep this short: Related Work does the detail.}
   forward camera (handle height, $\approx$0.67\,m): sittability heatmap, its
   bird's-eye view, and the goal it gives the planner.}}\label{fig:teaser}
 \end{figure}
-
-\TODO{Approach in one paragraph and the contributions as a list (mirror the CBF
-paper's style). Candidate contributions: (1) a pipeline that turns the robot's
-own recordings into sittability labels with no hand labeling (VLM gate and
-grounding, SAM masks, YOLO cross-check); (2) a real-time heatmap model, trained on
-those labels plus filtered ADE-Affordance, evaluated on held-out buildings
-against OOAL; (3) the finding that the label definition (floors and beds as
-``sittable'') and target shape decide whether public data helps; (4) a live
-end-to-end run on the real Glide, heatmap to steering command. State plainly
-where the learning is (R-f): the heatmap head.}
-
-\TODO{State the hypotheses the Results test (R-h asks whether the experiments
-support the hypothesis). From the proposal, revised to what was built: H1, a
-learned sittability model finds more seats, including non-standard ones, than a
-category detector or a pretrained affordance model (OOAL), on the robot's own
-view; possibly a new H, that public affordance data helps only once its label
-definition matches the task. Say that the proposal's H2 (geometric check) and H3
-(user feedback) were not tested.}
-
-\TODO{Scope vs.\ proposal, one or two sentences here or in
-Sec.~\ref{sec:setup}: GuideDog and Isaac Sim were replaced by real Glide
-recordings; instruction conditioning, the geometric check and user feedback are
-future work.}
-
-\TODO{Paper outline sentence.}
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section{RELATED WORK}\label{sec:related}
@@ -172,8 +229,7 @@ instead of boxes; no language model at all. Do not compare their mAP to our peak
 
 \textit{Assistive navigation.}
 \TODO{GuideDog~\cite{kim2026guidedog} (egocentric BLV guidance data, no affordance
-labels), BlindPilot~\cite{kayukawa2020blindpilot}, the Glide~\cite{glidance2026}.
-Companion planning paper~\cite{hagman2026cbf} uses this model's goals. Difference:
+labels), BlindPilot~\cite{kayukawa2020blindpilot}, the Glide~\cite{glidance2026}. Difference:
 seats as an affordance, on the real platform.}
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -277,8 +333,7 @@ Motivation: match the label definition to the task (Sec.~\ref{sec:problem}).
 Optional figure: ADE masks before/after the filter (data/plots/ade/).}
 
 \subsection{From heatmap to a navigation goal}\label{sec:bev}
-\TODO{Short (the planner is the companion paper's~\cite{hagman2026cbf} topic and
-not the learning part): lift pixels with the aligned depth, RANSAC floor plane,
+\TODO{Short (the planner is not the learning part): lift pixels with the aligned depth, RANSAC floor plane,
 bird's-eye grid of 5\,cm cells, keep the max score per cell, cells above a
 threshold become seat cells; seats stay obstacles and the goal is free floor
 within reach. Navigation function~\cite{rimon1992navfn} by multi-source Dijkstra,
@@ -427,8 +482,8 @@ feedback; loop not closed on the wheels. Map to proposal questions Q1--Q5.}
 \TODO{R-i Conclusion (2 pts): summarize the main points: auto-labels from
 foundation models train a small real-time model that beats OOAL on the robot's
 view; label definition and target shape decide whether public data helps; the
-pipeline ran live on the Glide. Hypotheses: H1 partly supported, H2 and H3 not
-tested.}
+pipeline ran live on the Glide. Whether H1 and H2 (Sec.~\ref{sec:intro}) held;
+the geometric check and user feedback were not tested.}
 
 \TODO{R-j Future work (3 pts), pick the most interesting ([PREP] 5): close the
 loop with differential steering and a person at the handle; geometric check from
