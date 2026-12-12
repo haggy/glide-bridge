@@ -388,7 +388,7 @@ loss (Section~\ref{sec:training}).
 frames that match these patterns are left out. 
 
 \begin{itemize}
-  \item Empty frames with an uncertain sit probably ($0.2\le p_\text{sit}<0.6$) 
+  \item Empty frames with an uncertain sit prbability ($0.2\le p_\text{sit}<0.6$) 
   \item frames where grounding returned a regular row of 
     near-identical boxes, a looping failure on rows of chairs, or hit the 12-object
     limit, so that seats are missing
@@ -674,7 +674,7 @@ use-cases like this.
   is empty.}\label{fig:qual}
 \end{figure*}
 
-\subsection{What Changes Effected the Outcome (H2)}\label{sec:ablation}
+\subsection{Which Changes Affected the Outcome (H2)}\label{sec:ablation}
 Table~\ref{table:ablation} lists the training runs in the order I made them, each
 rescored on the same test frames and labels. The most interesting observations
 are listed below.
