@@ -508,8 +508,8 @@ obstacles, and the goal region $\mathcal G$ is the free cells within 1\,m of a s
 cell, measured through any cells, so that a seat can be reached across the corner
 of a table (Fig.~\ref{fig:teaser-goal}).
 
-\textit{Navigation function.} A multi-source Dijkstra search from $\mathcal G$
-gives every cell $n$ its cost to the goal,
+\textit{Potential-Based Navigation function.} A multi-source Dijkstra search, a shortest-path search 
+run outwards from the goal on $\mathcal G$ gives every cell $n$ its cost to the goal,
 \begin{equation}
   D(n) = \min_{n=n_0,\dots,n_m\in\mathcal G}\;\sum_{i=0}^{m-1}
     \delta\,\lVert n_{i+1}-n_i\rVert\,\frac{c(n_i)+c(n_{i+1})}{2},
@@ -518,7 +518,9 @@ gives every cell $n$ its cost to the goal,
 over 8-connected paths, with cell size $\delta=0.05$\,m and step distances of 1 or
 $\sqrt2$ cells. The cell cost is $c=1+4\,o/100$ for costmap occupancy
 $0\le o<99$, so the path keeps away from obstacles when there is room, and is
-infinite on obstacles and seat cells (potential-based). Unknown cells are considered free. 
+infinite on obstacles and seat cells. Unknown cells are considered free because of an existing
+issue with the Glide's costmaps coming back nearly empty in terms of obstacles. Fixing this
+is logged as future work. 
 $D$ has no local minima. Every reachable cell outside $\mathcal G$ has a neighbour with a
 lower value, so following $-\nabla D$ always reaches the goal region, which
 is the property of a navigation function~\cite{rimon1992navfn}. The robot aims at
