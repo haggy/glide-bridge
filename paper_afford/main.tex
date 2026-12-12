@@ -77,7 +77,7 @@ the ability to sit on them.
 I train a lightweight affordance-based model that predicts a sittability heatmap from the Glide's
 forward camera. Glide recordings are preprocessed, labeled, and masked by an auto-label
 pipeline consisting of a vision-language model deciding which objects are sittable, a SAM model 
-draws their masks, and an object detector cross-checks them. The affordance model is a small head
+that draws their masks, and an object detector that cross-checks them. The affordance model is a small head
 on a frozen YOLO26n backbone, trained on recordings from the Glide and on public
 ADE-Affordance images.
 
