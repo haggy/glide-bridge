@@ -70,7 +70,7 @@ People who are blind or have low vision can now travel with robotic mobility aid
 such as the Glide, which the user pushes while it steers around obstacles. Finding
 a place to rest is difficult without sight. Asking the Glide to find a specific object (like a chair) 
 is not ideal since object detection models will
-hyperfixate on the object's class and ignore other objects where the user could also
+focus on the object's class and ignore other objects where the user could also
 rest, such as a bench or large stairway. A blind user does not know what types of seating are available 
 if the environment is not well known or subject to change. Instead, the user should be able to share
 a need (``I need to sit'') and the model should identify areas in the environment that \textit{afford}
@@ -79,7 +79,7 @@ the ability to sit on them.
 I train a lightweight affordance-based model that predicts a sittability heatmap from the Glide's
 forward camera. The affordance model is a trained convolutional head sitting atop
 a frozen pre-trained feature detection backbone. The affordance head is trained on data captured from
-the Glide itself and the public ADE-Affordance dataset.
+the Glide and the public ADE-Affordance dataset.
 
 On two held-out recordings, the hottest pixel of the heatmap lands on a seat in
 92\% of the frames that contain one, against 60 to 66\% for the pretrained OOAL
@@ -102,16 +102,16 @@ finds obstacles, and steers to lead the person around them. Avoiding obstacles i
 not all a person needs on the way, though. Someone who is tired or waiting needs
 somewhere to sit, and without sight a seat is hard to find. Rest areas can be anywhere in
 the room, and searching for it by touch is error-prone and comes with the risk of collisions
-with people and other objects. A trial-and-error approach to locating seats causes the user 
+with people and other objects. A trial-and-error approach to locating seats forces the user 
 to exert even more energy while attempting to find a place to rest.
 
 The request is a need, not an object. Today's guidance systems treat seating as an
-object category: the Glide can guide its user to named targets such as an open
+object category. The Glide can guide its user to named targets such as an open
 chair~\cite{glidance2026}, and BlindPilot~\cite{kayukawa2020blindpilot} leads blind
 users to empty chairs found with an object detector. Many places to sit are not
 chairs, however. Sofas, stools, benches built into walls and pillars,
 and in more extreme cases stairs, are all places a user can rest
-while a table, or a counter of a similar shape should not be suggested to our visually impaired users.
+while a table or a counter of a similar shape should not be suggested to visually impaired users.
 The safety-vs-completeness tradeoffs are also critical in this application. 
 A missed seat means walking a little further, but
 a false one can lead the person to sit somehwere that isn't stable or safe.
@@ -152,7 +152,7 @@ become the goal of a navigation function that gives the steering command.
 % bench."). If the COCO YOLO baseline is added (Sec. IV-A), name it in H1 again.
 The experiments test two hypotheses:
 \begin{itemize}
-\item[\textbf{H1}] A small model trained on automatic labels from the robot's
+\item[\textbf{H1}] A small model trained from the robot's
   viewpoint finds seats more reliably than a pretrained open-vocabulary affordance
   model.
 \item[\textbf{H2}] Public affordance data improves the generalizability of the model
@@ -162,8 +162,8 @@ The contributions of this paper are:
 \begin{itemize}
 \item a real-time affordance-based model purpose-built for the Glide platform that greatly extends
   its capabilities to assist users with finding places to rest, reliably and safely.
-\item a suite of diagnostic and demonstration tooling specifically for the Glide that
-  allows us to design, deploy, troubleshoot, and iterate quickly on platform improvements
+\item a suite of diagnostic and demonstration tooling specifically for the Glide 
+  allowing for fast design/deploy/verify cycles
 \item a labeling pipeline that turns a robot's recordings into sittability
   targets with no hand labeling
 \item live runs of the entire pipeline, from the Glide RGB-D camera inputs to the
