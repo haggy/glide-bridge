@@ -1,0 +1,867 @@
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% EC 518 final report: "Where Can I Sit?"  Skeleton on the course's IEEE
+% conference template (ieeeconf). See paper_afford/README.md.
+%
+% Prose is the author's. Blue \TODO{} notes say what each part should contain,
+% which rubric item it answers (R-a ... R-j, see README), and where its material
+% is; delete them as sections get written. Equations below are taken from the
+% code (src/model/dataset.py, affordance.py, train.py): check them against your
+% own reading before keeping them.
+%
+% Sources referred to in the notes:
+%   [PREP]  Drive doc "DHagman_EC518_Final_Presentation_Prep" (numbers, story)
+%   [PROP]  Drive doc "DHagman_EC518_Project_Proposal", tab "Full Proposal"
+%   [TRACK] Drive doc "DHagman_EC518_Issue_Tracking" (TD-n, PP-n, RB-n ids)
+%   [BEST]  demos/README.md, "Best affordance model" (runs, metrics)
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\documentclass[letterpaper, 10 pt, conference]{ieeeconf}
+
+\IEEEoverridecommandlockouts  % needed for \thanks
+\overrideIEEEmargins          % needed to meet printer requirements
+
+\input{preamble/common}
+\usepackage{booktabs}
+% Review version (line numbers, "For Review Only", author hidden) unless \finalversion
+% is defined; the final PDF is built with paper_afford/build_final.sh (-> main_final.pdf).
+\ifdefined\finalversion\else
+\input{preamble/reviewDraft}
+\fi
+
+% Generated figures and tables: written to the repo's figures_afford/ by
+% demos/afford/main_results.py (to be written). On Overleaf, upload them into this
+% project's figures/ folder and set \gen to figures/.
+\newcommand{\gen}{../figures_afford/}
+\graphicspath{{../figures_afford/}{figures/}}
+
+% Placeholder for a figure that doesn't exist yet: includes the file if it is
+% there, otherwise draws a labeled box of the given size. Remove once every
+% figure is generated.
+\newcommand{\figorbox}[3]{% {file}{width}{height}
+  \IfFileExists{\gen #1.pdf}{\includegraphics[width=#2]{#1}}{%
+  \IfFileExists{figures/#1.jpg}{\includegraphics[width=#2]{#1}}{%
+  \fbox{\parbox[c][#3][c]{\dimexpr#2-2\fboxsep-2\fboxrule}{\centering\scriptsize\texttt{\detokenize{#1}}}}}}}
+% Same for a generated table (.tex).
+\newcommand{\tableor}[1]{%
+  \IfFileExists{\gen #1.tex}{\input{\gen #1}}{\fbox{\scriptsize\texttt{\detokenize{#1}.tex} (generated)}}}
+
+% TODO(author): title. The proposal's "Instruction-Conditioned" no longer fits
+% (the built model has one "sittable" output, no instruction input).
+\title{\LARGE \bf
+I Need to Sit!\\
+Learned Sittability Affordances for a Robotic Mobility Aid
+}
+
+\author{Dave Hagman%
+\thanks{Dave Hagman is with Boston University, Boston, MA 02215, USA.}%
+}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+\pagestyle{empty}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{abstract}
+% First draft (2026-12-11). Numbers: [PREP] 4.1, 4.3, 4.4 and [BEST]; re-check them
+% against the generated tables once demos/afford/main_results.py exists.
+People who are blind or have low vision can now travel with robotic mobility aids
+such as the Glide, which the user pushes while it steers around obstacles. Finding
+a place to rest is difficult without sight. Asking the Glide to find a specific object (like a chair) 
+is not ideal since object detection models will
+hyperfixate on the object's class and ignore other objects where the user could also
+rest, such as a bench or large stairway. A blind user does not know what types of seating are available 
+if the environment is not well known or subject to change. Instead, the user should be able to share
+a need (``I need to sit'') and the model should identify areas in the environment that \textit{afford}
+the ability to sit on them.
+
+I train a lightweight affordance-based model that predicts a sittability heatmap from the Glide's
+forward camera. The affordance model is a trained convolutional head sitting atop
+a frozen pre-trained feature detection backbone. The affordance head is trained on data captured from
+the Glide itself and the public ADE-Affordance dataset.
+
+On two held-out recordings, the hottest pixel of the heatmap lands on a seat in
+92\% of the frames that contain one, against 60 to 66\% for the pretrained OOAL
+affordance model, at 14\,ms per frame on a GPU\@. The public data helped only after
+its labels were filtered because by default ADE-Affordance marks floors and beds as sittable, and
+with those labels, the model did worse than predicting no seats at all. The complete
+pipeline, from camera to steering command, was run live via integrations between 
+a laptop computer (running the model) and the Glide (streamed sensor data and receiving commands).
+\end{abstract}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{INTRODUCTION}\label{sec:intro}
+% First draft (2026-12-11). Sources: [PROP] Introduction and Related Work,
+% [PREP] sections 2 and 5.
+
+People who are blind or have low vision travel with a cane, a guide dog, or,
+increasingly, a robotic aid. The Glide~\cite{glidance2026} (Fig.~\ref{fig:glide})
+is a wheeled guide that the user pushes like a walker. It carries RGB-D cameras,
+finds obstacles, and steers to lead the person around them. Avoiding obstacles is
+not all a person needs on the way, though. Someone who is tired or waiting needs
+somewhere to sit, and without sight a seat is hard to find. Rest areas can be anywhere in
+the room, and searching for it by touch is error-prone and comes with the risk of collisions
+with people and other objects. A trial-and-error approach to locating seats causes the user 
+to exert even more energy while attempting to find a place to rest.
+
+The request is a need, not an object. Today's guidance systems treat seating as an
+object category: the Glide can guide its user to named targets such as an open
+chair~\cite{glidance2026}, and BlindPilot~\cite{kayukawa2020blindpilot} leads blind
+users to empty chairs found with an object detector. Many places to sit are not
+chairs, however. Sofas, stools, benches built into walls and pillars,
+and in more extreme cases stairs, are all places a user can rest
+while a table, or a counter of a similar shape should not be suggested to our visually impaired users.
+The safety-vs-completeness tradeoffs are also critical in this application. 
+A missed seat means walking a little further, but
+a false one can lead the person to sit somehwere that isn't stable or safe.
+The goal is therefore to bring the user within safe reaching distance of a real
+seat and from there they find it by touch. This is a very familiar user experience for
+someone who is blind or highly visually impaired.
+
+Gibson called what the environment offers an agent an
+\emph{affordance}~\cite{gibson1979ecological}, and sitting is a classic example.
+Whether a surface can be sat on depends on multiple factors like shape and geometry 
+relative to the user, not on its name~\cite{mark1987eyeheight}. Zhu and
+Zhu~\cite{zhu2026affordance} separate affordance from functionality. What an object
+was designed for, like a low wall, offers sitting although seating is not its function.
+Most learned affordance models, however, are built for tabletop
+manipulation~\cite{tang2025uad,yuan2024robopoint,li2025affgrasp} and lane-keeping~\cite{glidance2026product,glidance2026tech}. Those that do
+cover sitting, such as OOAL~\cite{li2024ooal} and
+ADE-Affordance~\cite{chuang2018ade_affordance}, learn it from photos taken close up
+or at eye height. The Glide's forward camera sits at the handle, about 0.67\,m
+above the floor, and looks ahead from a moving walker. Existing models also strive for
+generalizability over precision and reliability which is not acceptable when guiding
+blind users.
+
+My model learns sittability from the robot's own camera
+(Fig.~\ref{fig:teaser}) and specifically focuses on the needs of a blind user. 
+The primary training and test images come from recordings of the Glide
+pushed around the university campus. Following UAD~\cite{tang2025uad}, I distill
+the labels from a VLM offline. A vision-language
+model~\cite{qwen2026} decides whether a frame contains anything sittable and where,
+SAM~2~\cite{ravi2024sam2} turns each result into a mask, and a COCO
+detector~\cite{lin2014coco} cross-checks it. Each mask becomes a heatmap that peaks
+at the centre of the seat. The learned part of the system is a small head on a
+frozen YOLO26n backbone~\cite{ultralytics2026}, trained on these targets to
+predict a sittability heatmap from one color image. No language model runs on the
+robot. The heatmap is projected with the depth image onto the floor, and its seats
+become the goal of a navigation function that gives the steering command.
+
+% TODO(author): the proposal's H1 compared against a category detector ("chair.
+% bench."). If the COCO YOLO baseline is added (Sec. IV-A), name it in H1 again.
+The experiments test two hypotheses:
+\begin{itemize}
+\item[\textbf{H1}] A small model trained on automatic labels from the robot's
+  viewpoint finds seats more reliably than a pretrained open-vocabulary affordance
+  model.
+\item[\textbf{H2}] Public affordance data improves the generalizability of the model
+\end{itemize}
+
+The contributions of this paper are:
+\begin{itemize}
+\item a real-time affordance-based model purpose-built for the Glide platform that greatly extends
+  its capabilities to assist users with finding places to rest, reliably and safely.
+\item a suite of diagnostic and demonstration tooling specifically for the Glide that
+  allows us to design, deploy, troubleshoot, and iterate quickly on platform improvements
+\item a labeling pipeline that turns a robot's recordings into sittability
+  targets with no hand labeling
+\item live runs of the entire pipeline, from the Glide RGB-D camera inputs to the
+  steering command output
+\end{itemize}
+
+Section~\ref{sec:related} reviews related work and Section~\ref{sec:method}
+describes the labels, the model and the projection to a navigation goal.
+Section~\ref{sec:results} evaluates the model on held-out recordings and on the
+robot, and Section~\ref{sec:conclusions} concludes.
+
+\begin{figure}[t]
+  \centering
+  % Hand-made photos (paper_afford/figures/glide_*.jpg, cropped from the HEIC originals in
+  % the Drive folder, metadata stripped); not generated by main_results.py.
+  % Same figure as paper/main.tex (ME 570).
+  \subfloat[Front]{\includegraphics[height=2.2in]{glide_front}\label{fig:glide-front}}\hspace{0.15in}
+  \subfloat[Side]{\includegraphics[height=2.2in]{glide_side}\label{fig:glide-side}}
+  \caption{The Glide. Measured: wheel-to-wheel width 24\,cm, wheel diameter
+  19\,cm, front of the body to the handle 68\,cm, forward camera 50.5\,cm behind
+  the front.}\label{fig:glide}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  % Generated by demos/afford/main_results.py (fig_teaser); numbers in
+  % figures_afford/results.json ("teaser"). Frame pinned there (TEASER_FRAME).
+  \subfloat[]{\includegraphics{fig_teaser_camera}\label{fig:teaser-camera}}
+
+  \subfloat[]{\includegraphics{fig_teaser_bev}\label{fig:teaser-bev}}\hfill
+  \subfloat[]{\includegraphics{fig_teaser_goal}\label{fig:teaser-goal}}
+
+  \includegraphics{fig_teaser_legend}
+  % Draft caption (2026-12-11).
+  \caption{One frame of a recording the model never trained on (atrium lounge
+  at night): \protect\subref{fig:teaser-camera} the forward color image with
+  the predicted sittability heatmap (cross: its peak);
+  \protect\subref{fig:teaser-bev} the heatmap projected onto the floor with the
+  depth image, in the robot's frame (triangle: the Glide, heading up);
+  \protect\subref{fig:teaser-goal} the local costmap with the seat cells (heat
+  $\ge0.6$), the goal region within 1\,m of them, and the 2.1\,m path down the
+  navigation function, which commands a left turn.}\label{fig:teaser}
+\end{figure}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{RELATED WORK}\label{sec:related}
+% First draft (2026-12-11). Rubric: R-c describe the cited papers (2 pts), R-d
+% situate this work (2 pts); each paragraph ends with how this paper differs.
+% Descriptions follow the proposal's Related Work and the papers' abstracts; check
+% the ones marked VERIFY in biblio/refs.bib against the papers themselves.
+
+\textit{Affordance and sittability.} Gibson~\cite{gibson1979ecological} defined
+an affordance as what the environment offers an animal, relative to the animal's
+own body. Mark~\cite{mark1987eyeheight} showed that people judge the highest
+surface they can sit on in proportion to their own eye height, and adjust the
+judgment when their eye height is changed; sittability is perceived relative to
+the body, not read from an object's category. Zhu and Zhu~\cite{zhu2026affordance}
+review computational work on affordance and functionality, name sittable surfaces
+as a basic scene affordance, and note that current methods combine geometric
+analysis with learned patterns. Grabner et al.~\cite{grabner2011chair} detect
+places to sit by fitting a simulated seated person to 3-D scenes, which carries
+over from chairs to benches and sofas. These works define and test the affordance
+on full 3-D models or in the laboratory. I learn it from the images of a moving
+robot, where the decision has to be made in real time.
+
+\textit{Learned affordance maps.} AffordanceNet~\cite{do2018affordancenet} detects
+objects in RGB images and segments the affordances of their parts, such as where a
+tool can be grasped or cut with. AGD20K~\cite{luo2022agd20k} learns to ground
+affordances on objects from images of people using them, and includes ``sit on''
+among its categories. OOAL~\cite{li2024ooal} builds on it with frozen foundation
+model features and learns each affordance from a single example image, which lets
+it generalize to new objects. ADE-Affordance~\cite{chuang2018ade_affordance}
+labels the objects in ADE20K~\cite{zhou2017ade20k} scenes for whether a person can
+sit on, run on or grasp them, including cases where an action is possible but not
+appropriate. Most of these images are photographed close up or at eye height, and
+their definition of ``sittable'' is broad: in ADE-Affordance, floors and beds
+count. I use OOAL as the baseline and ADE-Affordance as extra training data, after
+filtering its labels to seats (Section~\ref{sec:ade}).
+
+\textit{Labels from foundation models.} Instead of labeling images by hand, recent
+work distills affordances from large pretrained models. UAD~\cite{tang2025uad}
+queries vision and vision-language models for affordance labels and trains a
+lightweight, task-conditioned decoder on frozen features; the decoder generalizes
+to real scenes and new object categories. RoboPoint~\cite{yuan2024robopoint}
+instruction-tunes a vision-language model to output image points where an action
+should happen, and AffordGrasp~\cite{tang2025affordgrasp} infers the task from an
+implicit request before grasping, much like ``I need to sit''.
+Aff-Grasp~\cite{li2025affgrasp} and GLOVER++~\cite{ma2025glover} instead learn
+affordances from videos and images of humans interacting with objects. All of
+these target manipulation. I follow UAD's recipe for navigation: a vision-language
+model~\cite{qwen2026} and SAM~2~\cite{ravi2024sam2} label the robot's own frames
+offline, and only the small distilled model runs at test time.
+
+\textit{Real-time affordance detection.} YOLOA~\cite{yoloa2025} adds an affordance
+branch to a YOLO object detector and trains it with a large language model
+adapter, which can be dropped after training so that the detector runs at
+real-time rates. My model follows the same idea of a light head on detector
+features, using the multi-scale features of a frozen YOLO26n~\cite{ultralytics2026}
+backbone, fused as in feature pyramid networks~\cite{lin2017fpn}. It differs in two
+ways: it outputs a dense heatmap rather than boxes, because the planner needs a
+goal per pixel, and no language model is used in training, only in labeling.
+
+\textit{Assistive navigation.} GuideDog~\cite{kim2026guidedog} is a dataset of
+about 22,000 egocentric street images annotated for guiding blind and low-vision
+pedestrians, with obstacles and directions but no affordances.
+BlindPilot~\cite{kayukawa2020blindpilot} is a robot that leads a blind user to a
+landmark object; it finds empty chairs with an object detector and stereo depth.
+The Glide~\cite{glidance2026} can likewise guide its user to named targets. These
+systems treat a seat as an object class. I treat it as an affordance, and evaluate
+it on recordings from the Glide itself.
+
+\textit{Random sample consensus.} RANSAC~\cite{fischler1981ransac,mathworks2026ransac} 
+is an iterative method for estimating a mathematical model from a data set 
+that contains outliers. It is widely used in 
+computer vision applications and is used here to create a birds-eye-view (BEV)
+of the heatmap so it can be reliably mapped to the costmap.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{METHOD}\label{sec:method}
+% First pass (2026-12-11). Rubric: R-e clearly explained, with contributions,
+% self-contained equations, differences from the original papers (4 pts); R-f each
+% step motivated, learning component (3 pts). Every number is a code default used
+% by the best run (2026-12-04_with_ade_heatmap): src/model/{dataset,affordance,
+% train,bev}.py, src/nav/navfn.py, ../model-tests/qwen-autolabel/autolabel.py.
+
+The method has an offline half and an online half (Fig.~\ref{fig:pipeline}).
+Offline, frames recorded on the Glide are labeled by foundation models, the labels
+are checked against an object detector and turned into heatmap targets, and a small
+network is trained on them, together with filtered public data. Online, only that
+network runs: it turns each forward color frame into a sittability heatmap, the
+depth image projects the heatmap onto the floor, and a navigation function turns
+the projected seats into a steering command. The vision-language model never runs
+on the robot.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics{fig_pipeline}
+  \caption{Pipeline. Offline (top), one training frame: the vision-language model is
+  confident a seat is in view ($p_\text{sit}\ge0.3$), grounding gives a box and a seat point per object, SAM turns them
+  into masks, boxes that fail the detector cross-check are left out of the loss
+  (none here), and the masks become the peaked target $S$ that trains the head,
+  together with ADE-Affordance. On the Glide (bottom), the frame of
+  Fig.~\ref{fig:teaser}: the model's heatmap is projected onto the floor with the
+  depth image, and the navigation function to the goal region gives the yaw-rate
+  command. Blue: trained.}\label{fig:pipeline}
+\end{figure*}
+
+\subsection{Problem statement}\label{sec:problem}
+The input is one color frame $\mathbf{x}\in{[0,1]}^{H\times W\times3}$ from the Glide's
+forward camera, $H\times W=360\times640$. The output is a sittability map
+$\hat S\in{[0,1]}^{H\times W}$ that is high on objects a person can sit on and
+low elsewhere. I define ``sittable'' by the label set the training uses: chairs,
+armchairs, sofas, stools and benches, including benches built into walls, and
+steps and stairs as a last resort. Floors, beds, tables and desks are not considered seats,
+although a person can physically sit on them, because a blind user guided to them
+would not expect them.
+
+The map is dense rather than a set of boxes for two reasons. First, the planner
+needs seats as places on the floor, and the depth image gives a 3-D point for
+every pixel, so a per-pixel score can be projected directly
+(Section~\ref{sec:bev}).
+Boxes would also bound objects unrelated to the sittable area such as a wall behind it.
+Second, a dense map allows for the model to simultaneously mark all pixels on the costmap while
+retaining the ability to keep sittable objects independent of each other even when they are directly
+next to each other (like many chairs lined up against a wall). The target shape
+(Section~\ref{sec:targets}) and the main metric (Section~\ref{sec:setup}) follow
+from this.
+
+\subsection{Automatic labels}\label{sec:labels}
+No frame was labeled by hand. Following UAD~\cite{tang2025uad}, I distill labels
+from foundation models offline, in three stages per frame.
+
+\textit{VLM + Confidence Condition} A vision-language model, Qwen3.5~\cite{qwen2026} (9\,B parameters,
+4-bit weights, run locally), is asked whether anything in the frame could be sat on,
+``even remotely'', with ledges, low walls and steps listed as examples. The prompt
+is deliberately inclusive, so that the condition misses few seats (a cross-check is explained 
+below to further refine the results). Rather than keep only the model's yes or no
+answer, I measure how confident it is in each. A language model writes its answer one
+word piece (token) at a time, and before each one it assigns a probability to every
+possible token. At the first word of the answer, $P(\texttt{yes})$ is the total
+probability of tokens that read ``yes'' (such as ``yes'' and ``Yes''), taken from the
+20 most likely, and $P(\texttt{no})$ is the same for ``no''. The rest of the
+probability goes to other tokens, so the two do not sum to one in general.
+Normalizing them gives
+\begin{equation}
+  p_\text{sit} = \frac{P(\texttt{yes})}{P(\texttt{yes}) + P(\texttt{no})},
+  \label{eq:psit}
+\end{equation}
+and frames with $p_\text{sit}\ge0.3$ go on to grounding. A short context added to
+both prompts says that the camera is low on a wheeled robot, that its own wheel may
+be in view, and that people are not seats. In early runs these were the two most common false
+positives.
+
+\textit{Grounding.} The same model is asked for every sittable object, with a
+short label, a box around the whole object and a point on its seat, as JSON with
+at most 12 objects. Tables and desks are excluded in the prompt.
+
+\textit{Masks.} SAM~2.1~\cite{ravi2024sam2} turns each box and point into a mask
+of the whole object. Whole objects are the target, rather than seat surfaces:
+the user needs to be brought within reach of the seat, and then finds it by
+touch.
+
+\textit{Detector cross-check.} The confidence condition gives one probability per frame, not per
+object, so a frame with one real chair can pass with a wrong second box. Each box $b$
+is therefore checked against a COCO-trained YOLO26n
+detector~\cite{ultralytics2026,lin2014coco} and kept as a seat if
+\begin{equation}
+  s(b) = \frac{p_\text{sit} + w_c\, c(b)}{1 + w_c} \ge 0.5,
+  \label{eq:crosscheck}
+\end{equation}
+where $c(b)$ is the confidence of the best COCO chair, couch or bench detection that
+overlaps $b$ with an intersection over union of at least $0.3$ (zero if there is
+none) and $w_c$ weights the detector for the box's label $c$. COCO has no class for
+built-in benches, so the detector often misses them; with equal weights
+($w_c=1$), only 135 of 765 bench boxes remained. I set $w_c=0.5$ for benches and
+$0.8$ for every other seat label. $w_c<0.5$ included many non-sittable objects. Labels COCO has no class for
+(stools, steps, stairs) keep $s(b)=p_\text{sit}$. Boxes that fail the check, or
+whose label is not one of the seat labels of Section~\ref{sec:problem} (for example
+wheelchairs and ledges), are not treated as background: they are left out of the
+loss (Section~\ref{sec:training}).
+
+\textit{Frame filters.} Reviewing the labels showed four failure patterns, and
+frames that match these patterns are left out. 
+
+\begin{itemize}
+  \item Empty frames with an uncertain sit prbability ($0.2\le p_\text{sit}<0.6$) 
+  \item frames where grounding returned a regular row of 
+    near-identical boxes, a looping failure on rows of chairs, or hit the 12-object
+    limit, so that seats are missing
+  \item frames with two boxes for the same object (intersection over union above $0.9$)
+\end{itemize}
+After filtering, roughly $\sim4,600$ Glide frames remain.
+% TODO(author): a figure with one frame through gate -> boxes -> masks -> target
+% would help here (data/plots/label_review/).
+
+\subsection{Peaked heatmap targets}\label{sec:targets}
+For the seat masks $M_1,\dots,M_J$ of a frame, the target is
+\begin{equation}
+  S(u) = \max_j \frac{d_j(u)}{\max_{u'} d_j(u')},
+  \label{eq:target}
+\end{equation}
+where $d_j(u)$ is the Euclidean distance from pixel $u$ to the nearest pixel
+outside $M_j$, which is zero outside the mask. Each object therefore rises from 0 at
+its outline to 1 at its most interior point, whatever its size. The maximum over
+objects keeps chairs that touch as separate peaks, where a sum would merge them and
+exceed 1. Frames without seats have $S=0$. Like the centre heatmaps of keypoint
+detectors~\cite{zhou2019centernet}, the target says where an object is most surely
+an object, which is what the peak of the prediction needs to find. A flat target
+($S=1$ inside every mask) tells the network to reproduce exact outlines, which
+the automatic masks do not give reliably. Ablation showed that on the same data it trained much
+worse (Section~\ref{sec:ablation}).
+
+\subsection{Model}\label{sec:model}
+The network (Fig.~\ref{fig:arch}) is a small head on a frozen object detector.
+The detector is YOLO26n~\cite{ultralytics2026}, pretrained on COCO, whose classes
+include chairs, couches and benches, so its features already respond to most
+seats. Its neck produces feature maps $F_3$, $F_4$ and $F_5$ at strides 8, 16 and
+32 with 64, 128 and 256 channels, combining fine detail with wider
+context~\cite{lin2017fpn}. The head brings each to 256 channels with a
+$1\times1$ convolution $W_i$, upsamples $F_4$ and $F_5$ to the resolution of $F_3$
+(nearest neighbour, $U_2$ and $U_4$) and concatenates them:
+\begin{gather}
+  Z = \bigl[\,W_3F_3,\; U_2(W_4F_4),\; U_4(W_5F_5)\,\bigr]
+    \in\mathbb R^{768\times\frac H8\times\frac W8},\label{eq:fuse}\\
+  \hat S = \mathcal U_8\bigl(C_2 * \operatorname{SiLU}(C_1 * Z)\bigr),\label{eq:head}
+\end{gather}
+where $C_1$ is a $3\times3$ convolution with 768 output channels, $C_2$ a
+$3\times3$ convolution to one channel, and $\mathcal U_8$ bilinear upsampling back
+to the input size. The head has 5.43\,M trainable parameters, almost all in $C_1$;
+the backbone's are not trained. The frame is padded from $640\times360$ to
+$640\times384$, a multiple of the largest stride. The output is not passed
+through a sigmoid during training; at test time it is clipped to $[0,1]$.
+
+Freezing the backbone keeps the number of trained parameters small enough for a
+few thousand automatically labeled frames, and keeps the network as fast as the
+detector it is built on. The design follows YOLOA~\cite{yoloa2025}, which adds an
+affordance branch to a YOLO detector, with two differences: the output is a dense
+map instead of boxes, and no language model is involved in training, which UAD's
+recipe has already moved to the labeling step.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics{fig_arch}
+  \caption{AffordGlide. The frozen YOLO26n gives three feature maps (channels and
+  size for the padded $384\times640$ input); the trained head (blue) fuses them at
+  stride 8 and predicts the heatmap $\hat S$, upsampled to the input size.}\label{fig:arch}
+\end{figure}
+
+\subsection{Public data: ADE-Affordance with a seat filter}\label{sec:ade}
+The Glide recordings come from a handful of buildings. To add variety, I also
+train on ADE20K~\cite{zhou2017ade20k}, whose scenes ADE-Affordance~\cite{chuang2018ade_affordance}
+labels object by object for whether a person can sit on, run on or grasp them; I
+use the $\sim10,000$ images that have these labels. I later discovered that I could not use the 
+dataset as it is out-of-the-box because the ``sittable'' labels include objects that the Glide
+model should not consider sittable such as floors, grass, and rugs.
+With these labels as targets the model never did
+better than predicting no seats at all (Section~\ref{sec:ablation}). I therefore
+keep an object labeled sittable only if its ADE20K class is one of 33 seat classes
+(chairs of all kinds, armchairs, sofas, benches, stools, ottomans, bleachers,
+steps and stairs), matching Section~\ref{sec:problem}, and build peaked
+targets~\eqref{eq:target} from the remaining instances as for the Glide frames.
+Images are resized to $640\times360$.
+% VERIFY(author): ADE-Affordance's relationship files mark sittable objects with
+% value 6; check the paper's label scheme before describing it further.
+
+\subsection{Training}\label{sec:training}
+The loss is the mean squared error over the valid pixels of a batch,
+\begin{equation}
+  \mathcal L = \frac{\sum_{u} v(u)\,{\bigl(\hat S(u)-S(u)\bigr)}^2}{\sum_u v(u)},
+  \label{eq:loss}
+\end{equation}
+summed over the images of the batch, where the mask $v(u)\in\{0,1\}$ is 0 on the
+padding and inside the boxes that failed the checks of Section~\ref{sec:labels}.
+Leaving those boxes out, rather than labeling them 0, keeps an uncertain chair
+from teaching the network that chairs are background.
+
+Most recorded frames contain no seat, so each epoch uses every training frame with
+a seat, an equal number of frames without one drawn at random, and all ADE training
+images, shuffled together. Glide frames are mirrored left to right with
+probability $0.5$. I train the head with AdamW (learning rate $10^{-4}$, weight
+decay $10^{-4}$, batch size 8) for 30 epochs, and keep the epoch with the lowest
+loss on the held-out Glide recordings (Section~\ref{sec:setup}).
+
+\subsection{From heatmap to a navigation goal}\label{sec:bev}
+The heatmap becomes a goal for the planner in three steps.
+
+\textit{Projection.} The depth image is registered to the color image, so each
+pixel $(u_x,u_y)$ with depth $z$ gives a point $P=z\,K^{-1}{[u_x,u_y,1]}^\top$ in
+the camera frame, with intrinsics $K$. The floor is projected using RANSAC fitted to 
+these points to generate the plane. I accept the fit if it puts the camera 0.55 to 0.85\,m
+above the floor and otherwise use the nominal pose (0.67\,m high, measured on the
+recordings). Points up to 2\,m above the floor are binned into a bird's-eye grid
+of 5\,cm cells (the resolution of the Glide's costmap) and each cell keeps the
+highest score among its points (Fig.~\ref{fig:teaser-bev}).
+
+\textit{Goal region.} With the robot's odometry pose, the grid is moved into the
+local costmap, and cells scoring at least $0.6$ become seat cells $\mathcal S$.
+The person wants to sit on the seat, not to walk into it, so seat cells are
+obstacles, and the goal region $\mathcal G$ is the free cells within 1\,m of a seat
+cell, measured through any cells, so that a seat can be reached across the corner
+of a table (Fig.~\ref{fig:teaser-goal}).
+
+\textit{Potential-Based Navigation function.} A multi-source Dijkstra search, a shortest-path search 
+run outwards from the goal on $\mathcal G$ gives every cell $n$ its cost to the goal,
+\begin{equation}
+  D(n) = \min_{n=n_0,\dots,n_m\in\mathcal G}\;\sum_{i=0}^{m-1}
+    \delta\,\lVert n_{i+1}-n_i\rVert\,\frac{c(n_i)+c(n_{i+1})}{2},
+  \label{eq:navfn}
+\end{equation}
+over 8-connected paths, with cell size $\delta=0.05$\,m and step distances of 1 or
+$\sqrt2$ cells. The cell cost is $c=1+4\,o/100$ for costmap occupancy
+$0\le o<99$, so the path keeps away from obstacles when there is room, and is
+infinite on obstacles and seat cells. Unknown cells are considered free because of an existing
+issue with the Glide's costmaps coming back nearly empty in terms of obstacles. Fixing this
+is logged as future work. 
+$D$ has no local minima. Every reachable cell outside $\mathcal G$ has a neighbour with a
+lower value, so following $-\nabla D$ always reaches the goal region, which
+is the property of a navigation function~\cite{rimon1992navfn}. The robot aims at
+the point $0.8$\,m along this path and turns towards it with yaw rate
+$\omega=\operatorname{clip}(e,-0.6,0.6)$\,rad/s, where $e$ is the heading error
+in radians and $0.6$\,rad/s is the limit of the Glide's differential steering.
+The person's walking speed is considered to be outside of our control.
+
+%%%%
+\section{RESULTS}\label{sec:results}
+% Draft (2026-12-12). Every number below is in figures_afford/results.json or
+% data/afford_eval/scores.json, both written by demos/afford/main_results.py.
+
+\subsection{Experimental setup}\label{sec:setup}
+
+\textit{Collection.} All Glide data comes from one robot, a Glidance alpha~2
+prototype, pushed by a person through buildings on the Boston University campus.
+Its forward camera is an RGB-D camera on the handle, about 0.67\,m above the floor
+(from floor fits to its depth). It records $640\times360$ color and registered depth
+at up to 6\,fps. I recorded ROS~2 bags on the robot and replayed them on a laptop.
+On early recordings the robot kept a color frame only when a depth frame arrived
+within about 10\,ms, so the forward stream fell to 1 to 2.5\,fps with gaps of
+several seconds. This limited how many frames each walk produced. The robot's
+local costmap held no obstacles in any recording, so for the navigation experiments
+I rebuilt it from the same depth and odometry with the robot's costmap settings
+($7\times7$\,m rolling window, 5\,cm cells, 0.2\,m robot radius).
+
+\textit{Data.} Table~\ref{table:data} lists the 20 recordings used. Sixteen are
+bags recorded between November~21 and~26, and four are forward-camera videos from
+July and November. They cover lounges, a lecture hall, a classroom, a lab,
+hallways, an outdoor colonnade, wooden benches built into walls and curved steel
+benches around pillars. Every frame was labeled by the pipeline of
+Section~\ref{sec:labels}. After its filters, 4,610 forward-camera frames remain,
+1,696 of them with at least one seat. No label was checked by hand. I reviewed the
+labels on contact sheets and through their agreement with the detector, which is
+how the filters of Section~\ref{sec:labels} were found. The scores below are still
+measured against the automatic labels, so they inherit the labels' errors
+(Section~\ref{sec:limitations}). ADE-Affordance adds 10,011 images, of which 9,010
+are used for training.
+
+\textit{Training and test sets.} Neighbouring frames of one walk are nearly
+identical, so a random split would put copies of the same view on both sides. I
+split by recording instead. The test set is two whole recordings. One is an atrium
+lounge at night (November~22), in a building no training recording visits, and the
+other is a classroom full of chairs (November~25). Together they have 639 frames,
+385 with seats. The other 18 recordings (3,971 frames, 1,311 with seats) are for
+training. Every run in Table~\ref{table:ablation} kept both test recordings out of
+its training data. The bench recordings of November~26 are a second evaluation set
+(266 frames, 135 with seats). They are training data for every run from row~5 of
+Table~\ref{table:ablation} on, so their scores for those runs are upper bounds.
+
+\textit{Training details.} The final model trained for 30 epochs
+(Section~\ref{sec:training}) on one RTX 4070 Ti GPU, at 165\,s per epoch and
+83\,min in all. The checkpoint with the lowest loss on the test recordings is kept
+(epoch 27). Choosing the epoch on the test set biases its scores slightly upward.
+Over the last ten epochs, peak hit on the test set ranged from 0.91 to 0.94, and
+the kept epoch scores 0.92.
+
+\textit{Metrics.} The planner uses only the place where the heatmap is highest, so
+the main metric scores that pixel. For frame $f$ with target $S_f$, prediction
+$\hat S_f$ and valid pixels $V_f$ (the loss mask of Eq.~\eqref{eq:loss}), let
+$\hat u_f=\arg\max_{u\in V_f}\hat S_f(u)$ and $m_f=\hat S_f(\hat u_f)$. Over the
+set $F_s$ of frames with a seat,
+\begin{equation}
+  \text{peak hit} = \frac{1}{|F_s|}\sum_{f\in F_s}\mathbf 1\bigl[S_f(\hat u_f)>0\bigr],
+  \label{eq:peakhit}
+\end{equation}
+which is the share of seat frames whose hottest pixel lies on a seat. The
+\textit{frame AUROC} is the probability that $m_f$ of a random seat frame exceeds
+$m_f$ of a random empty frame, with ties counting one half. It measures whether the
+height of the peak tells the two kinds of frame apart. Two pixel scores pool every
+valid pixel of the set, with the positives $P=\{u:S(u)>0\}$. The \textit{pixel AP}
+is the area under the curve of precision against recall of $\hat S$ as a seat
+detector. The \textit{best IoU} is
+$\max_t |\{\hat S>t\}\cap P|/|\{\hat S>t\}\cup P|$, the mask overlap at the
+threshold $t$ that suits each model best. All four scores are unchanged by any
+increasing rescaling of $\hat S$, so they are fair to OOAL, whose maps live on a
+different scale. The \textit{loss ratio} is the loss of Eq.~\eqref{eq:loss} over
+the set divided by that of predicting zero everywhere. A ratio below 1 is better
+than predicting no seat at all.
+
+\textit{Baselines.} The first baseline is OOAL~\cite{li2024ooal}, the ``sit on''
+map of the released checkpoint. I run it at its native $224\times224$ input and at
+$336\times588$, which keeps the frame's aspect ratio and doubles the number of
+image patches, and resize its maps to the frame. The second is a category
+detector, the COCO YOLO26n~\cite{ultralytics2026} the backbone comes from. It keeps
+chair, couch and bench boxes with confidence $c\ge0.05$ and draws each as a pyramid
+of height $c$ that peaks at the box centre, the box analogue of the targets. This
+is the ``find a chair'' approach of the introduction. The labels also favour it,
+because the cross-check of Eq.~\eqref{eq:crosscheck} removed boxes this detector
+disagreed with. The third is my model trained on the Glide data alone. The proposal
+also named open-vocabulary detection and VLM pointing as baselines. I left them
+out, because the VLM is the teacher here, so scoring it against the labels it made
+would be circular, and neither runs at the camera's frame rate on the robot's
+hardware.
+
+\begin{table}[t]
+  \caption{Recordings by date and start time, with the usable forward-camera frames
+  after the label filters, the frames with at least one seat, and the split. Videos
+  are marked (v).}\label{table:data}
+  \centering
+  \scriptsize
+  \tableor{table_data}
+\end{table}
+
+\subsection{Comparison on held-out recordings (H1)}\label{sec:main}
+Table~\ref{table:main} answers H1. On the 385 seat frames of the test recordings,
+the peak of my model's heatmap lands on a seat in 92\% of frames, against 60 to
+66\% for OOAL, and my model is ahead on every metric. Per recording, its peak hit
+is 0.89 in the unseen building (250 of 280 frames) and 0.98 in the classroom (103
+of 105). OOAL reaches 0.61 to 0.69 and 0.57 to 0.59. Fig.~\ref{fig:qual} shows
+that OOAL often masks the right object but with low confidence, with a mean peak of 0.21
+on seat frames at $336\times588$. It also responds to floors and walls, so its
+maximum often falls elsewhere, as in column~(b) of Fig.~\ref{fig:qual}. OOAL was
+trained on AGD20K, which holds close-up photos of objects being used. At the
+Glide's height, chairs are small, distant and seen from below. The larger input
+raises OOAL's peak hit from 0.60 to 0.66 but does not improve its masks. These findings support H1.
+On this viewpoint, a 5.4\,M-parameter head trained on automatic labels
+beats a pretrained affordance model.
+
+The category detector is a stronger baseline. Its boxes find 79\% of seat frames.
+Because it is either confident or silent, it separates seat frames from empty ones
+almost as well as my model (AUROC 0.95 vs.\ 0.98) and fires least on empty frames
+(mean peak 0.04 vs.\ 0.14). It falls behind where the seat is not a clear COCO
+object, such as the armchairs in the dark lounge (Fig.~\ref{fig:qual}a) and, most
+clearly, the benches of Section~\ref{sec:benches}. Its best IoU comes close to mine
+(0.45 vs.\ 0.50), although it only draws boxes. These results strengthen the argument that 
+affordance-based approaches may perform better than pure object detectors in
+use-cases like this.
+
+\begin{table}[t]
+  \caption{Test recordings (639 frames, 385 with a seat). Hit is the peak hit, the
+  share of seat frames whose hottest pixel is on a seat. AP and IoU are the pixel AP
+  and best IoU. Loss is the loss ratio to predicting zero, where lower is better.
+  The best value of each column is in bold.}\label{table:main}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{3pt}
+  \tableor{table_main}
+\end{table}
+
+\begin{figure*}[t]
+  \centering
+  % Generated by demos/afford/main_results.py (fig_qual); frames pinned in QUAL_FRAMES.
+  \includegraphics{fig_qual}
+  \caption{Example frames (columns) with the auto-label target and each model's map
+  (rows). The YOLO box map draws each detected box as a pyramid that peaks at the
+  box centre with the box's confidence, as scored in Table~\ref{table:main}. The
+  cyan cross marks each map's peak.~(a)~Armchairs in the unseen atrium
+  lounge at night. My model's peak is on an armchair and OOAL's is on the floor.
+  (b)~Distant chairs in the classroom, which OOAL barely responds to. (c)~A wooden
+  bench built into a wall, which the detector does not see. This bench recording is
+  training data for my model.~(d)~An armchair at the frame's edge that the labels
+  missed. My model and the detector both find it and are both scored as false
+  positives.~(e)~A staircase, which my model marks as sittable although its label
+  is empty.}\label{fig:qual}
+\end{figure*}
+
+\subsection{Which Changes Affected the Outcome (H2)}\label{sec:ablation}
+Table~\ref{table:ablation} lists the training runs in the order I made them, each
+rescored on the same test frames and labels. The most interesting observations
+are listed below.
+
+\textit{The learning rate did not matter.} Four rates from $3\times10^{-5}$ to
+$10^{-3}$ (row~1) end within 0.01 of each other, and halving the final rate
+(row~9) changes nothing.
+
+\textit{Head network capacity matters.} The first head was a single $3\times3$ convolution from the
+fused features to the output. Its peak was in the right place, but its maps were
+flat, with a mean peak of 0.42 on seat frames. Adding the hidden layer of
+Eq.~\eqref{eq:head} on the same data (rows 2 and~3) increaseed the peak hit from 0.86
+to 0.91 and reduced the loss ratio from 0.64 to 0.54.
+
+\textit{Robot data mattered most.} The rows that add Glide recordings affect the
+scores the most, but only where the new recordings resemble the test scene. The
+seven recordings of November~25 (row~4) are from the same evening as the test
+classroom and raise the pixel AP to 0.66. The bench recordings (row~5) raise the
+bench peak hit from 0.37 to 0.97 but leave the test set unchanged.
+
+\textit{Public data helped but requires adjustment.} With
+ADE-Affordance's ``sit'' labels (row~6), floors and beds become targets. The
+peak hit fell to 0.71 and the loss ratio rose to 1.32, which is worse than
+predicting no seat at all. Keeping only the seat classes of Section~\ref{sec:ade}
+recovered most of the loss (row~7). Giving the ADE targets the same peaked shape as
+the Glide targets (Eq.~\eqref{eq:target}, row~8) made the best model. Compared with
+the Glide-only model (row~5), the public data leaves the peak hit (0.92) and AUROC
+(0.98) unchanged and improves the masks, with the pixel AP rising from 0.62 to 0.68
+and the best IoU from 0.45 to 0.50. H2 is therefore partly supported. The public
+data makes the heatmap cover seats more completely on unseen recordings, but it
+does not find seats in more frames, and it costs accuracy on benches, as the next
+section shows.
+
+\begin{table}[t]
+  \caption{Training runs in order, each scored on the test recordings, with columns
+  as in Table~\ref{table:main}. Each row keeps every change of the rows above it and
+  adds one more. Rows 7 and~8 change how the ADE labels are used, with flat or peaked
+  targets for the ADE objects. Row~9 repeats row~8 at half the learning rate, and
+  row~8 is the final model. Bench is the peak hit on the bench recordings.
+  The best value of each column is in bold.}\label{table:ablation}
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{2.5pt}
+  \tableor{table_ablation}
+\end{table}
+
+\subsection{Built-in benches}\label{sec:benches}
+Benches built into walls and around pillars are the seats an object detector is
+least likely to know, so they test the premise of H1 more directly than chairs do.
+Table~\ref{table:bench} gives the peak hit per bench recording. The COCO detector
+finds the seat in 30\% of these frames, and in only 1 of 29 on the second steel
+bench recording. OOAL does better at 0.76. It also beats my model as it was before
+it saw such benches, the run of row~4 (``Before''), which scores 0.37 on these
+unseen recordings. After training on them, my model finds 0.97 (Glide only) and
+0.89 (with ADE). These are training recordings, though, so the numbers show only
+that the model can learn the benches, not that it generalizes to new ones. The ADE
+data slightly reduced accuracy here, mostly on the long wooden wall benches (0.92 to 0.75).
+ADE has few benches like them, and more than half of ADE-Affordance's bench objects
+are labeled as not sittable. For a navigation aid, this is the main finding about
+non-standard seats. A model learns them from a few labeled walks, but not from
+category labels or public data.
+
+\begin{table}[t]
+  \caption{Peak hit on the bench recordings of November~26, with the number of
+  seat frames in brackets. Before is the run of Table~\ref{table:ablation} row~4,
+  which never saw these recordings. Glide and +ADE are rows 5 and~8, which were
+  trained on them.}\label{table:bench}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{3pt}
+  \tableor{table_bench}
+\end{table}
+
+\subsection{Live run on the Glide and runtime}\label{sec:live}
+On December~3 the whole pipeline ran live on the robot. The forward camera's color
+and depth, the odometry and the costmap streamed over Wi-Fi to a laptop. The laptop
+ran the model, the floor projection and the navigation function, and showed the
+steering command it sent (Fig.~\ref{fig:live}). In the run of Fig.~\ref{fig:live}, the person pushed the
+Glide down a hallway towards a group of armchairs. The command first turns towards
+them ($\omega=-0.60$\,rad/s, heading error $-40^\circ$), eases as the path lines up
+($-0.37$\,rad/s, $-21^\circ$), and is nearly straight on arrival ($+0.07$\,rad/s,
+$+4^\circ$, with 0.63\,m of cost-to-goal left). Over Wi-Fi the laptop received color
+frames at about 4\,Hz and produced plans at 1.0 to 1.6\,Hz.
+
+The model itself is not the bottleneck. It takes 13.8\,ms per $640\times360$ frame
+on the desktop GPU (RTX 4070 Ti) and 97\,ms on its CPU (Ryzen 7 3800X, 8 threads),
+including pre- and post-processing, which is well within the camera's 6\,fps. The
+live rate is set by the Wi-Fi link and by the projection and planning on the
+laptop.
+
+\begin{figure}[t]
+  \centering
+  % Generated by demos/afford/main_results.py (fig_live) from the Dec 3 screen
+  % recording LIVE_CLIP (Drive "Planner Previews"); frames pinned in LIVE_FRAMES.
+  \includegraphics{fig_live}
+  \caption{Live on the Glide (December~3), three moments of one approach. The top
+  row shows the robot's color frame with the heatmap, with a cross at its peak. The
+  bottom row shows the navigation function's cost-to-goal $D$ around the robot,
+  brighter near a goal, with the robot in red and the commanded heading in blue. The
+  text gives the yaw-rate command, the heading error and $D$ at the
+  robot.}\label{fig:live}
+\end{figure}
+
+\subsection{Failure cases and limitations}\label{sec:limitations}
+It is still up for debate whether stairs should be considered ``sittable'' for blind
+and severly vision-impairs users. Geometric checks (future work) could be used to
+isolate unsafe stairs from safe ones. For example, narrow stairwells should not be 
+considered places to rest in most cases as they pose a risk of collision with other
+people while seated. Wide staircases may provide a safer area to rest and could be 
+a valid option. In Fig.~\ref{fig:qual}~(e) the staircase is the hottest region of a
+frame labeled empty.
+
+The model's peak misses the seat in 32 test frames, 30 of them in the unseen
+building. Most of these misses are of three kinds. The peak may be on a seat the
+labels left out, such as an ottoman or a chair next to the labeled ones. It may be
+on a low, flat object, such as cardboard boxes on the floor. Or it may lie just
+outside the outline of a labeled seat.
+
+The evaluation also has some limits. First, all scores are measured against automatic
+labels, so where the labels are wrong, the scores are wrong too.
+Fig.~\ref{fig:qual}~(d) is counted as a false positive although the model is right,
+and a hand-checked test set is needed to give absolute numbers. Second, the test
+set is two recordings from two buildings, indoors, each at one time of day. The
+results may not hold outdoors or in crowds. Third, the epoch was chosen on the test
+recordings (Section~\ref{sec:setup}).
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{CONCLUSION AND FUTURE WORK}\label{sec:conclusions}
+% Draft (2026-12-12). Numbers as in Section V (figures_afford/results.json).
+
+A real-time affordance-based model was shown to be highly effective at locating areas
+to rest and guiding users to them in both simulation and on the real Glide platform.
+A sittability model was trained specifically for the Glide from the robot's recordings, with labels
+distilled offline and curated via an auto-labeling pipeline. The model is a 5.4\,M-parameter 
+head on a frozen YOLO26n backbone + neck. On two held-out recordings its heatmap peak lands 
+on a seat in 92\% of the frames that contain one, against 60 to 66\% 
+for the pretrained OOAL affordance model and 79\%
+for a COCO chair, couch and bench detector, and it runs in 14\,ms per frame. This
+supports H1. A small model trained on the robot's viewpoint finds seats more
+reliably than a pretrained affordance model.
+
+H2 is only partly supported. Public affordance data made the heatmaps cover seats
+more completely on unseen recordings (pixel AP 0.62 to 0.68), but it did not find
+seats in more frames and it lowered accuracy on built-in benches. It also helped
+only after its labels were matched to the task. With ADE-Affordance's ``sit''
+labels, which include floors and beds, the model did worse than predicting no seats
+at all. 
+Recordings from the robot, the label definition and the shape of the target moved the results far more than the
+learning rate did. Built-in benches show this most clearly. Neither the category
+detector nor the model before it found them. A few recorded walks 
+past the benches were enough to learn them.
+
+The whole pipeline, from the camera through the heatmap, the floor projection and
+the navigation function to a steering command, ran live through the Glide.
+
+The most important next step is to fully integrate an accurate costmap from the glide where
+the graph is not mostly free cells. Further investigation is necessary to determine the 
+root cause of why the Glide is producing such empty costmaps on its own.
+
+Having the Glide search for places to rest should be switchable, ideally enabled and disabled
+via voice commands. The Glide handle supports audio input and output through its embedded 
+microphone and speaker so this would be a matter of introducing a voice-to-instruction model
+and conditioning the sittability model activation based on that result. By default, searching
+for a seat should be disabled and only enabled when a request from the user is observed 
+(ex. ``I need to sit''). An initial step towards that capability, with a much smaller scope,
+would be to make it switchable via the on-handle buttons. A specific button sequence is entered, an audio
+cue is sent to the user (ex. ``Searching for a seat''), and the sittability pipeline is enabled
+to locate a seat and guide the user to it.
+
+Improving safety is an onboing priority. Stairs are a complicated seating option and being led to
+a staircase could be a hazard for a blind user. Stairs may become a separate seating class,
+with its own geometric check on the depth image where the height, slope, and area of a
+candidate surface is evaluated. It could then reject stairs that are hazardous. The same check could take the user's
+preferred seat height so the request ``I need to sit'' is tailored to the individual user.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section*{ACKNOWLEDGMENT}
+I am grateful to Alan Nguyen for his contributions to the simulation environments used to more rigorously evaluate
+my model and help drive future improvements. I also thank Professor Eshed Ohn-Bar for the opportunity to
+work with the Glide platform.
+
+\addtolength{\textheight}{-0cm}  % balance the last page's columns by hand at the end
+
+\bibliographystyle{biblio/ieee}
+\bibliography{biblio/IEEEFull,biblio/IEEEConfFull,biblio/OtherFull,biblio/refs}
+
+\end{document}

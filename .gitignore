@@ -32,3 +32,16 @@ paper/main.pdf
 paper/main_final.pdf
 paper/*.upa
 paper/*.upb
+
+# EC 518 report: generated figures (demos/afford/main_results.py) and LaTeX build files
+/figures_afford/
+paper_afford/*.aux
+paper_afford/*.bbl
+paper_afford/*.blg
+paper_afford/*.log
+paper_afford/*.out
+paper_afford/*.synctex.gz
+paper_afford/*.fdb_latexmk
+paper_afford/*.fls
+paper_afford/*.upa
+paper_afford/*.upb
