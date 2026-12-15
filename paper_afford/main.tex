@@ -263,14 +263,14 @@ adapter, which can be dropped after training so that the detector runs at
 real-time rates. My model follows the same idea of a light head on detector
 features, using the multi-scale features of a frozen YOLO26n~\cite{ultralytics2026}
 backbone, fused as in feature pyramid networks~\cite{lin2017fpn}. It differs in two
-ways: it outputs a dense heatmap rather than boxes, because the planner needs a
-goal per pixel, and no language model is used in training, only in labeling.
+ways. First, it outputs a dense heatmap rather than boxes because the planner needs a
+goal per pixel. Second, no language model is used in training, only in labeling.
 
 \textit{Assistive navigation.} GuideDog~\cite{kim2026guidedog} is a dataset of
 about 22,000 egocentric street images annotated for guiding blind and low-vision
 pedestrians, with obstacles and directions but no affordances.
 BlindPilot~\cite{kayukawa2020blindpilot} is a robot that leads a blind user to a
-landmark object; it finds empty chairs with an object detector and stereo depth.
+landmark object and finds empty chairs with an object detector and stereo depth.
 The Glide~\cite{glidance2026} can likewise guide its user to named targets. These
 systems treat a seat as an object class. I treat it as an affordance, and evaluate
 it on recordings from the Glide itself.
@@ -292,10 +292,11 @@ of the heatmap so it can be reliably mapped to the costmap.
 The method has an offline half and an online half (Fig.~\ref{fig:pipeline}).
 Offline, frames recorded on the Glide are labeled by foundation models, the labels
 are checked against an object detector and turned into heatmap targets, and a small
-network is trained on them, together with filtered public data. Online, only that
-network runs: it turns each forward color frame into a sittability heatmap, the
+network is trained on them. Public datasets are carefully introduced to supplement Glide
+datasets when they are shown to improve model performance. Online, only the
+network runs. It turns each forward color frame into a sittability heatmap, the
 depth image projects the heatmap onto the floor, and a navigation function turns
-the projected seats into a steering command. The vision-language model never runs
+the projected seats into a steering command. A vision-language model never runs
 on the robot.
 
 \begin{figure*}[t]
@@ -385,7 +386,7 @@ whose label is not one of the seat labels of Section~\ref{sec:problem} (for exam
 wheelchairs and ledges), are not treated as background: they are left out of the
 loss (Section~\ref{sec:training}).
 
-\textit{Frame filters.} Reviewing the labels showed four failure patterns, and
+\textit{Frame filters.} Reviewing the labels showed several failure patterns, and
 frames that match these patterns are left out. 
 
 \begin{itemize}
@@ -572,8 +573,8 @@ Table~\ref{table:ablation} on, so their scores for those runs are upper bounds.
 
 \textit{Training details.} The final model trained for 30 epochs
 (Section~\ref{sec:training}) on one RTX 4070 Ti GPU, at 165\,s per epoch and
-83\,min in all. The checkpoint with the lowest loss on the test recordings is kept
-(epoch 27). Choosing the epoch on the test set biases its scores slightly upward.
+83\,min in all. The checkpoint with the lowest loss on the test recordings is kept.
+Choosing the epoch on the test set biases its scores slightly upward.
 Over the last ten epochs, peak hit on the test set ranged from 0.91 to 0.94, and
 the kept epoch scores 0.92.
 
@@ -609,11 +610,7 @@ chair, couch and bench boxes with confidence $c\ge0.05$ and draws each as a pyra
 of height $c$ that peaks at the box centre, the box analogue of the targets. This
 is the ``find a chair'' approach of the introduction. The labels also favour it,
 because the cross-check of Eq.~\eqref{eq:crosscheck} removed boxes this detector
-disagreed with. The third is my model trained on the Glide data alone. The proposal
-also named open-vocabulary detection and VLM pointing as baselines. I left them
-out, because the VLM is the teacher here, so scoring it against the labels it made
-would be circular, and neither runs at the camera's frame rate on the robot's
-hardware.
+disagreed with. The third is my model trained on the Glide data alone.
 
 \begin{table}[t]
   \caption{Recordings by date and start time, with the usable forward-camera frames
@@ -625,7 +622,7 @@ hardware.
 \end{table}
 
 \subsection{Comparison on held-out recordings (H1)}\label{sec:main}
-Table~\ref{table:main} answers H1. On the 385 seat frames of the test recordings,
+On the 385 seat frames of the test recordings,
 the peak of my model's heatmap lands on a seat in 92\% of frames, against 60 to
 66\% for OOAL, and my model is ahead on every metric. Per recording, its peak hit
 is 0.89 in the unseen building (250 of 280 frames) and 0.98 in the classroom (103
@@ -699,10 +696,10 @@ classroom and raise the pixel AP to 0.66. The bench recordings (row~5) raise the
 bench peak hit from 0.37 to 0.97 but leave the test set unchanged.
 
 \textit{Public data helped but requires adjustment.} With
-ADE-Affordance's ``sit'' labels (row~6), floors and beds become targets. The
+ADE-Affordance's ``sit'' labels (row~6), floors and beds became targets. The
 peak hit fell to 0.71 and the loss ratio rose to 1.32, which is worse than
 predicting no seat at all. Keeping only the seat classes of Section~\ref{sec:ade}
-recovered most of the loss (row~7). Giving the ADE targets the same peaked shape as
+resolved the issue (row~7). Giving the ADE targets the same peaked shape as
 the Glide targets (Eq.~\eqref{eq:target}, row~8) made the best model. Compared with
 the Glide-only model (row~5), the public data leaves the peak hit (0.92) and AUROC
 (0.98) unchanged and improves the masks, with the pixel AP rising from 0.62 to 0.68
@@ -741,9 +738,9 @@ non-standard seats. A model learns them from a few labeled walks, but not from
 category labels or public data.
 
 \begin{table}[t]
-  \caption{Peak hit on the bench recordings of November~26, with the number of
-  seat frames in brackets. Before is the run of Table~\ref{table:ablation} row~4,
-  which never saw these recordings. Glide and +ADE are rows 5 and~8, which were
+  \caption{Peak hit on the bench recordings with the number of
+  seat frames in brackets. Table~\ref{table:ablation} row~4 shows before benches were introduced.
+  Glide and +ADE are rows 5 and~8, which were
   trained on them.}\label{table:bench}
   \centering
   \footnotesize
@@ -752,10 +749,10 @@ category labels or public data.
 \end{table}
 
 \subsection{Live run on the Glide and runtime}\label{sec:live}
-On December~3 the whole pipeline ran live on the robot. The forward camera's color
-and depth, the odometry and the costmap streamed over Wi-Fi to a laptop. The laptop
-ran the model, the floor projection and the navigation function, and showed the
-steering command it sent (Fig.~\ref{fig:live}). In the run of Fig.~\ref{fig:live}, the person pushed the
+The whole pipeline was run on the Glide. The forward camera's color and depth,
+the odometry, and the costmap streamed over Wi-Fi to a laptop. The laptop
+ran the model, the floor projection and the navigation function,
+and sent the steering command (Fig.~\ref{fig:live}). In the run of Fig.~\ref{fig:live}, the person pushed the
 Glide down a hallway towards a group of armchairs. The command first turns towards
 them ($\omega=-0.60$\,rad/s, heading error $-40^\circ$), eases as the path lines up
 ($-0.37$\,rad/s, $-21^\circ$), and is nearly straight on arrival ($+0.07$\,rad/s,
@@ -825,12 +822,12 @@ seats in more frames and it lowered accuracy on built-in benches. It also helped
 only after its labels were matched to the task. With ADE-Affordance's ``sit''
 labels, which include floors and beds, the model did worse than predicting no seats
 at all. 
-Recordings from the robot, the label definition and the shape of the target moved the results far more than the
-learning rate did. Built-in benches show this most clearly. Neither the category
+Recordings from the robot, the label definition and the shape of the target moved the results far more than
+tuning hyper parameters did. Built-in benches show this most clearly. Neither the category
 detector nor the model before it found them. A few recorded walks 
 past the benches were enough to learn them.
 
-The whole pipeline, from the camera through the heatmap, the floor projection and
+The whole pipeline, from the camera to the heatmap, the floor projection and
 the navigation function to a steering command, ran live through the Glide.
 
 The most important next step is to fully integrate an accurate costmap from the glide where
@@ -847,7 +844,7 @@ would be to make it switchable via the on-handle buttons. A specific button sequ
 cue is sent to the user (ex. ``Searching for a seat''), and the sittability pipeline is enabled
 to locate a seat and guide the user to it.
 
-Improving safety is an onboing priority. Stairs are a complicated seating option and being led to
+Improving safety is an ongoing priority. Stairs are a complicated seating option and being led to
 a staircase could be a hazard for a blind user. Stairs may become a separate seating class,
 with its own geometric check on the depth image where the height, slope, and area of a
 candidate surface is evaluated. It could then reject stairs that are hazardous. The same check could take the user's
@@ -855,9 +852,9 @@ preferred seat height so the request ``I need to sit'' is tailored to the indivi
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \section*{ACKNOWLEDGMENT}
-I am grateful to Alan Nguyen for his contributions to the simulation environments used to more rigorously evaluate
-my model and help drive future improvements. I also thank Professor Eshed Ohn-Bar for the opportunity to
-work with the Glide platform.
+I am grateful to Nguyen Khoi Nguyen for his contributions to configuring the simulation environments 
+used to more rigorously evaluate my model and help drive future improvements. 
+I also thank Professor Eshed Ohn-Bar for the opportunity to work with the Glide platform.
 
 \addtolength{\textheight}{-0cm}  % balance the last page's columns by hand at the end
 

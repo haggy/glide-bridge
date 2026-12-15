@@ -984,7 +984,7 @@ def table_main(out: Path, sc: dict[str, dict[str, object]]) -> dict[str, object]
     from demos.afford.evaluate import FINAL, GLIDE_ONLY, YOLO_NAME
     v = sc["validation"]
     models: dict[str, dict] = v["models"]          # type: ignore[assignment]
-    rows = [(FINAL, "Ours, Glide + ADE"), (GLIDE_ONLY, "Ours, Glide only"),
+    rows = [(FINAL, "Mine, Glide + ADE"), (GLIDE_ONLY, "Mine, Glide only"),
             (YOLO_NAME, "COCO YOLO26n boxes"), ("OOAL 336x588", r"OOAL, $336\times588$"),
             ("OOAL 224x224", r"OOAL, $224\times224$")]
     best = {k: max(models[m][k] for m, _ in rows)
